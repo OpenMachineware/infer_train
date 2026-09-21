@@ -1,4 +1,4 @@
-# Benchmark IQ2_S × Q8_K performance - comparing scalar vs NEON
+# Benchmark IQ2_S × Q8_K performance
 
 from src.core.ops.cpu.simd.iq2s_q8k_neon import vec_dot_iq2s_q8k_neon
 from src.core.thread_pool import now_ns
@@ -7,79 +7,77 @@ from std.memory import Pointer
 from std.origin import MutUntrackedOrigin
 
 def main():
-    var nb = 1000  # Number of blocks
+    var nb = 1000
+    var iterations = 10000
+    var warmup = 1000
 
     # Allocate test data
     # IQ2_S block: 82 bytes
-    # Q8_K block: 336 bytes (4 bytes d + 256 bytes qs + 64 bytes bsums)
+    # Q8_K block: 292 bytes
     var x = unsafe_alloc[UInt8](nb * 82, alignment=64)
-    var y = unsafe_alloc[UInt8](nb * 336, alignment=64)
+    var y = unsafe_alloc[UInt8](nb * 292, alignment=64)
 
-    # Initialize IQ2_S data
+    # Initialize IQ2_S data (matching llama.cpp)
     # Layout:
     # - d: FP16 (2 bytes, offset 0)
-    # - qs[0..31]: grid indices (32 bytes, offset 2)
-    # - signs[32..63]: sign bytes (32 bytes, offset 34)
-    # - qh[0..7]: high bits (8 bytes, offset 66)
-    # - scales[0..7]: packed scales (8 bytes, offset 74)
+    # - qs[64]: grid indices (64 bytes, offset 2)
+    # - qh[8]: high bits (8 bytes, offset 66)
+    # - scales[8]: scales (8 bytes, offset 74)
     for i in range(nb):
         var x_base = i * 82
 
-        # d = 1.0
-        x.unsafe_offset(x_base).unsafe_bitcast[Scalar[DType.float16]]().unsafe_store(Scalar[DType.float16](1.0))
+        # d = 1.0 (FP16) - manual store
+        # FP16 1.0 = 0x3C00 (little-endian: 0x00, 0x3C)
+        x.unsafe_store(offset=x_base, val=UInt8(0x00))
+        x.unsafe_store(offset=x_base + 1, val=UInt8(0x3C))
 
-        # qs[0..31]: grid indices
-        for j in range(32):
+        # qs[64]: grid indices
+        for j in range(64):
             x.unsafe_store(offset=x_base + 2 + j, val=UInt8((i + j) % 256))
 
-        # signs[0..31]: sign bytes
-        for j in range(32):
-            x.unsafe_store(offset=x_base + 34 + j, val=UInt8(0))
-
-        # qh[0..7]: high bits for grid index
+        # qh[8]: high bits
         for j in range(8):
             x.unsafe_store(offset=x_base + 66 + j, val=UInt8(0))
 
-        # scales[0..7]: 4-bit scales (nibbles)
+        # scales[8]: scales
         for j in range(8):
-            x.unsafe_store(offset=x_base + 74 + j, val=UInt8(0x11))
+            x.unsafe_store(offset=x_base + 74 + j, val=UInt8(0))
 
-    # Initialize Q8_K data
+    # Initialize Q8_K data (matching llama.cpp)
     for i in range(nb):
-        var y_base = i * 336
+        var y_base = i * 292
 
-        # d = 1.0
+        # d = 1.0 (FP32)
         y.unsafe_offset(y_base).unsafe_bitcast[Scalar[DType.float32]]().unsafe_store(Scalar[DType.float32](1.0))
 
-        # qs[256] - signed int8 values (match llama.cpp: (i+j+1)%256 - 128)
+        # qs[256]: signed int8 values
         for j in range(256):
-            var val = ((i + j + 1) % 256) - 128
-            # Convert to unsigned byte (bitcast from int8 to uint8)
-            if val < 0:
-                val = val + 256
-            y.unsafe_store(offset=y_base + 4 + j, val=UInt8(val))
+            var val = (j + 1) % 256
+            if val >= 128:
+                val = val - 256
+            y.unsafe_store(offset=y_base + 4 + j, val=UInt8(val & 0xFF))
 
     var x_ptr = Pointer[UInt8, MutUntrackedOrigin](x)
     var y_ptr = Pointer[UInt8, MutUntrackedOrigin](y)
 
-    # Test NEON version
-    print("=== IQ2_S NEON Version ===")
-    var result_neon = vec_dot_iq2s_q8k_neon(x_ptr, y_ptr, nb)
+    # Warmup - use the kernel correctly
+    for _ in range(warmup):
+        var _ = vec_dot_iq2s_q8k_neon(x_ptr, y_ptr, nb)
 
-    # Warmup
-    for _ in range(3):
-        result_neon = vec_dot_iq2s_q8k_neon(x_ptr, y_ptr, nb)
+    # Benchmark
+    var start = now_ns()
+    var result = Float32(0)
+    for _ in range(iterations):
+        result = Float32(0)  # Reset each iteration
+        result += vec_dot_iq2s_q8k_neon(x_ptr, y_ptr, nb)
+    var elapsed = now_ns() - start
 
-    # Benchmark NEON
-    var t0 = now_ns()
-    for _ in range(10):
-        result_neon = vec_dot_iq2s_q8k_neon(x_ptr, y_ptr, nb)
-    var t1 = now_ns()
+    var elapsed_ns = Float64(elapsed)
+    var elapsed_ms = elapsed_ns / 1e6
+    var flops = 2.0 * Float64(nb) * 256.0 * Float64(iterations) * 1e9 / elapsed_ns
+    var gflops = flops / 1e9
 
-    var elapsed_neon = Float64(t1 - t0) / 1e9 / 10.0
-    var flops = Float64(nb) * 512.0
-    var gflops_neon = flops / elapsed_neon / 1e9
-
-    print("Result:", result_neon)
-    print("Time:", elapsed_neon, "seconds")
-    print("GFLOPS:", gflops_neon)
+    print("IQ2_S Mojo benchmark (nb=", nb, ")")
+    print("  Result: ", result)
+    print("  Time: ", elapsed_ms, " ms")
+    print("  GFLOPS: ", gflops)
