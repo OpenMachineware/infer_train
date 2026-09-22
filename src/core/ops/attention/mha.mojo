@@ -992,9 +992,29 @@ def mha_forward_batch(
 
     # === Step 1: QKV Projections ===
     var t_qkv_start = now_ns()
-    var q_flat = wq.proj(x, dummy_scale, use_gpu=False)  # [T, n_heads * head_dim]
-    var k_flat = wk.proj(x, dummy_scale, use_gpu=False)
-    var v_flat = wv.proj(x, dummy_scale, use_gpu=False)
+
+    # Use fused projection for K-quant weights to avoid redundant Q8_K quantization
+    # All Q, K, V weights are K-quant types (ggml_type 11-15) or IQ4_XS (23)
+    var all_kquant = (wq.ggml_type >= 11 and wq.ggml_type <= 15) or wq.ggml_type == 23
+    all_kquant = all_kquant and ((wk.ggml_type >= 11 and wk.ggml_type <= 15) or wk.ggml_type == 23)
+    all_kquant = all_kquant and ((wv.ggml_type >= 11 and wv.ggml_type <= 15) or wv.ggml_type == 23)
+
+    var q_flat: Tensor[DType.float16, 2]
+    var k_flat: Tensor[DType.float16, 2]
+    var v_flat: Tensor[DType.float16, 2]
+
+    if all_kquant and wq.quantized and wk.quantized and wv.quantized:
+        # Fused path: single Q8_K quantization, then threaded projections
+        var flags = detect_cpu_flags()
+        (q_flat, k_flat, v_flat) = fused_qkv_projection_mixed(
+            x, wq.data, wk.data, wv.data,
+            wq.ggml_type, wk.ggml_type, wv.ggml_type, flags
+        )
+    else:
+        # Fallback: separate projections
+        q_flat = wq.proj(x, dummy_scale, use_gpu=False)
+        k_flat = wk.proj(x, dummy_scale, use_gpu=False)
+        v_flat = wv.proj(x, dummy_scale, use_gpu=False)
 
     if bq.numel() > 0:
         q_flat = add_row_cpu[DType.float16](q_flat, bq)
@@ -1004,6 +1024,7 @@ def mha_forward_batch(
         v_flat = add_row_cpu[DType.float16](v_flat, bv)
     var t_qkv_end = now_ns()
     var qkv_us = (t_qkv_end - t_qkv_start) // 1000
+    print("  QKV Proj:", qkv_us, "us (fused:", all_kquant, ")")
 
     # Handle fused Q+gate (qwen35)
     var q3 = tensor_zeros[DType.float16, 3](
@@ -1093,7 +1114,7 @@ def mha_forward_batch(
 
     var t_rope_end = now_ns()
     var rope_us = (t_rope_end - t_rope_start) // 1000
-    print("  RoPE+KV: ", rope_us, "us")
+    # print("  RoPE+KV: ", rope_us, "us")
 
     # =========================================================================
     # Phase 2: Flash Attention for each head
@@ -1252,7 +1273,7 @@ def mha_forward_batch_fp32(
 
     var t_qkv_end = now_ns()
     var qkv_us = (t_qkv_end - t_qkv_start) // 1000
-    print("  QKV Proj (FP32 BLAS):", qkv_us, "us")
+    # print("  QKV Proj (FP32 BLAS):", qkv_us, "us")
 
     # Reshape QKV to [n_heads, T, head_dim] FP32
     var q3 = _qkv_reshape[DType.float32](q_flat, n_heads, head_dim)
@@ -1297,7 +1318,7 @@ def mha_forward_batch_fp32(
 
     var t_rope_end = now_ns()
     var rope_us = (t_rope_end - t_rope_start) // 1000
-    print("  RoPE+KV:", rope_us, "us")
+    # print("  RoPE+KV:", rope_us, "us")
 
     # === Step 3: Flash Attention (FP32) ===
     var t_attn_start = now_ns()
@@ -1384,13 +1405,13 @@ def mha_forward_batch_fp32(
     var out_flat = _flat_view[DType.float32](out3, q_out_dim)
     var t_attn_end = now_ns()
     var attn_us = (t_attn_end - t_attn_start) // 1000
-    print("  Attention:", attn_us, "us")
+    # print("  Attention:", attn_us, "us")
 
     # === Step 4: O Projection (FP32 BLAS) ===
     var t_o_start = now_ns()
     var result = wo.proj_fp32(out_flat)
     var t_o_end = now_ns()
     var o_proj_us = (t_o_end - t_o_start) // 1000
-    print("  O Proj (FP32 BLAS):", o_proj_us, "us")
+    # print("  O Proj (FP32 BLAS):", o_proj_us, "us")
 
     return result
