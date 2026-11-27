@@ -147,9 +147,15 @@ impl TimingStats {
 /// Forward executor for single-token generation
 pub struct ForwardExecutor {
     pub model: SimpleModel,
-    /// KV cache: [layer][seq_pos][head][dim] for key and value
+    /// KV cache: [layer][seq_pos][head][dim] for key and value (FP32, for backward compatibility)
     pub kv_cache_k: Vec<Vec<f32>>,
     pub kv_cache_v: Vec<Vec<f32>>,
+    /// Quantized KV cache: [layer][position][block] in Q8_0 format
+    /// Each layer has separate K and V caches
+    kv_cache_k_q8: Vec<Vec<crate::types::BlockQ8_0>>,
+    kv_cache_v_q8: Vec<Vec<crate::types::BlockQ8_0>>,
+    /// Whether to use quantized KV cache
+    use_quant_kv: bool,
     kv_capacity: usize,
     pub seq_pos: usize,
     quant_buf: QuantizedInput,
@@ -173,6 +179,11 @@ pub struct ForwardExecutor {
     batch_attn_output: Vec<f32>,
     batch_gate: Vec<f32>,
     batch_up: Vec<f32>,
+    /// Pre-allocated transient buffers for batch forward (avoid per-layer allocation)
+    batch_normed_attn: Vec<f32>,
+    batch_attn_out: Vec<f32>,
+    batch_normed_ffn: Vec<f32>,
+    batch_ffn_out: Vec<f32>,
     /// Debug mode: output intermediate states
     pub debug_mode: bool,
     /// Debug output for each layer
@@ -234,6 +245,26 @@ impl ForwardExecutor {
                 config.n_layers
             ];
 
+        // Quantized KV cache (Q8_0 format)
+        let nb_per_pos =
+            (config.head_dim() + crate::types::QK8_0 - 1) / crate::types::QK8_0;
+        let kv_cache_k_q8 =
+            vec![
+                vec![
+                    crate::types::BlockQ8_0 { d: 0, qs: [0; 32] };
+                    config.n_kv_heads * initial_capacity * nb_per_pos
+                ];
+                config.n_layers
+            ];
+        let kv_cache_v_q8 =
+            vec![
+                vec![
+                    crate::types::BlockQ8_0 { d: 0, qs: [0; 32] };
+                    config.n_kv_heads * initial_capacity * nb_per_pos
+                ];
+                config.n_layers
+            ];
+
         // Pre-compute layer weight names
         let layer_weights: Vec<LayerWeightNames> =
             (0..config.n_layers).map(LayerWeightNames::new).collect();
@@ -255,10 +286,19 @@ impl ForwardExecutor {
         let batch_gate = vec![0.0f32; max_batch * config.intermediate_size];
         let batch_up = vec![0.0f32; max_batch * config.intermediate_size];
 
+        // Pre-allocate transient buffers for batch forward
+        let batch_normed_attn = vec![0.0f32; max_batch * config.hidden_size];
+        let batch_attn_out = vec![0.0f32; max_batch * config.hidden_size];
+        let batch_normed_ffn = vec![0.0f32; max_batch * config.hidden_size];
+        let batch_ffn_out = vec![0.0f32; max_batch * config.hidden_size];
+
         Self {
             model,
             kv_cache_k,
             kv_cache_v,
+            kv_cache_k_q8,
+            kv_cache_v_q8,
+            use_quant_kv: true, // Enable optimized quantized KV cache
             kv_capacity: initial_capacity,
             seq_pos: 0,
             quant_buf: QuantizedInput::new(),
@@ -278,6 +318,10 @@ impl ForwardExecutor {
             batch_attn_output,
             batch_gate,
             batch_up,
+            batch_normed_attn,
+            batch_attn_out,
+            batch_normed_ffn,
+            batch_ffn_out,
             debug_mode: false,
             debug_states: Vec::new(),
             timing: RefCell::new(None),
@@ -316,6 +360,18 @@ impl ForwardExecutor {
                     config.n_kv_heads * new_capacity * config.head_dim(),
                     0.0,
                 );
+
+                // Also resize quantized KV cache
+                let nb_per_pos = (config.head_dim() + crate::types::QK8_0 - 1)
+                    / crate::types::QK8_0;
+                self.kv_cache_k_q8[layer].resize(
+                    config.n_kv_heads * new_capacity * nb_per_pos,
+                    crate::types::BlockQ8_0 { d: 0, qs: [0; 32] },
+                );
+                self.kv_cache_v_q8[layer].resize(
+                    config.n_kv_heads * new_capacity * nb_per_pos,
+                    crate::types::BlockQ8_0 { d: 0, qs: [0; 32] },
+                );
             }
             self.kv_capacity = new_capacity;
         }
@@ -328,6 +384,18 @@ impl ForwardExecutor {
         }
         for layer in &mut self.kv_cache_v {
             layer.fill(0.0);
+        }
+        for layer in &mut self.kv_cache_k_q8 {
+            for block in layer.iter_mut() {
+                block.d = 0;
+                block.qs.fill(0);
+            }
+        }
+        for layer in &mut self.kv_cache_v_q8 {
+            for block in layer.iter_mut() {
+                block.d = 0;
+                block.qs.fill(0);
+            }
         }
     }
 
@@ -811,13 +879,38 @@ impl ForwardExecutor {
         // KV cache update (k is already RoPE'd)
         let t_kv = std::time::Instant::now();
         let kv_head_offset = self.seq_pos * head_dim;
+        let nb_per_pos =
+            (head_dim + crate::types::QK8_0 - 1) / crate::types::QK8_0;
+
         for h in 0..n_kv_heads {
             let src_offset = h * head_dim;
             let dst_offset = h * self.kv_capacity * head_dim + kv_head_offset;
+
+            // FP32 cache update
             self.kv_cache_k[layer_idx][dst_offset..dst_offset + head_dim]
                 .copy_from_slice(&k[src_offset..src_offset + head_dim]);
             self.kv_cache_v[layer_idx][dst_offset..dst_offset + head_dim]
                 .copy_from_slice(&v[src_offset..src_offset + head_dim]);
+
+            // Quantized KV cache update (Q8_0)
+            if self.use_quant_kv {
+                let q8_offset = h * self.kv_capacity * nb_per_pos
+                    + self.seq_pos * nb_per_pos;
+
+                // Quantize K
+                crate::backend::arm::quant::quantize_q8_0(
+                    &k[src_offset..src_offset + head_dim],
+                    &mut self.kv_cache_k_q8[layer_idx]
+                        [q8_offset..q8_offset + nb_per_pos],
+                );
+
+                // Quantize V
+                crate::backend::arm::quant::quantize_q8_0(
+                    &v[src_offset..src_offset + head_dim],
+                    &mut self.kv_cache_v_q8[layer_idx]
+                        [q8_offset..q8_offset + nb_per_pos],
+                );
+            }
         }
         self.time_op("kv_update", t_kv.elapsed().as_micros() as u64);
 
@@ -825,23 +918,47 @@ impl ForwardExecutor {
         let t_attn = std::time::Instant::now();
         let attn_output: &mut [f32] =
             self.arena.alloc_zeroed(n_heads * head_dim);
-        for h in 0..n_heads {
-            let kv_head_idx = h * n_kv_heads / n_heads;
-            let k_cache = &self.kv_cache_k[layer_idx]
-                [kv_head_idx * self.kv_capacity * head_dim..];
-            let v_cache = &self.kv_cache_v[layer_idx]
-                [kv_head_idx * self.kv_capacity * head_dim..];
 
-            flash_attn_f32(
-                &q[h * head_dim..(h + 1) * head_dim],
-                &k_cache[..(self.seq_pos + 1) * head_dim],
-                &v_cache[..(self.seq_pos + 1) * head_dim],
-                None,
-                &mut attn_output[h * head_dim..(h + 1) * head_dim],
-                head_dim,
-                self.seq_pos + 1,
-                1.0 / (head_dim as f32).sqrt(),
-            );
+        if self.use_quant_kv {
+            // Use quantized KV cache with optimized attention
+            use crate::backend::arm::flash_attn::flash_attn_q8_0_optimized;
+
+            for h in 0..n_heads {
+                let kv_head_idx = h * n_kv_heads / n_heads;
+                let q8_offset = kv_head_idx * self.kv_capacity * nb_per_pos;
+
+                flash_attn_q8_0_optimized(
+                    &q[h * head_dim..(h + 1) * head_dim],
+                    &self.kv_cache_k_q8[layer_idx][q8_offset
+                        ..q8_offset + (self.seq_pos + 1) * nb_per_pos],
+                    &self.kv_cache_v_q8[layer_idx][q8_offset
+                        ..q8_offset + (self.seq_pos + 1) * nb_per_pos],
+                    self.seq_pos + 1,
+                    head_dim,
+                    &mut attn_output[h * head_dim..(h + 1) * head_dim],
+                    1.0 / (head_dim as f32).sqrt(),
+                );
+            }
+        } else {
+            // Use FP32 KV cache
+            for h in 0..n_heads {
+                let kv_head_idx = h * n_kv_heads / n_heads;
+                let k_cache = &self.kv_cache_k[layer_idx]
+                    [kv_head_idx * self.kv_capacity * head_dim..];
+                let v_cache = &self.kv_cache_v[layer_idx]
+                    [kv_head_idx * self.kv_capacity * head_dim..];
+
+                flash_attn_f32(
+                    &q[h * head_dim..(h + 1) * head_dim],
+                    &k_cache[..(self.seq_pos + 1) * head_dim],
+                    &v_cache[..(self.seq_pos + 1) * head_dim],
+                    None,
+                    &mut attn_output[h * head_dim..(h + 1) * head_dim],
+                    head_dim,
+                    self.seq_pos + 1,
+                    1.0 / (head_dim as f32).sqrt(),
+                );
+            }
         }
         self.time_op("flash_attn", t_attn.elapsed().as_micros() as u64);
 
@@ -1008,6 +1125,11 @@ impl ForwardExecutor {
         let mut batch_attn_output = std::mem::take(&mut self.batch_attn_output);
         let mut batch_gate = std::mem::take(&mut self.batch_gate);
         let mut batch_up = std::mem::take(&mut self.batch_up);
+        // Take transient buffers too
+        let mut batch_normed_attn = std::mem::take(&mut self.batch_normed_attn);
+        let mut batch_attn_out = std::mem::take(&mut self.batch_attn_out);
+        let mut batch_normed_ffn = std::mem::take(&mut self.batch_normed_ffn);
+        let mut batch_ffn_out = std::mem::take(&mut self.batch_ffn_out);
 
         // Resize buffers if needed and get slices
         let q_len = n_tokens * n_heads * head_dim;
@@ -1040,15 +1162,27 @@ impl ForwardExecutor {
             batch_up.resize(gate_len, 0.0);
         }
 
-        // Zero out buffers for this batch
-        batch_q[..q_len].fill(0.0);
-        batch_k[..k_len].fill(0.0);
-        batch_v[..v_len].fill(0.0);
-        batch_q_normed[..q_len].fill(0.0);
-        batch_k_normed[..k_len].fill(0.0);
-        batch_attn_output[..q_len].fill(0.0);
-        batch_gate[..gate_len].fill(0.0);
-        batch_up[..gate_len].fill(0.0);
+        // Resize transient buffers
+        let batch_len = n_tokens * hidden_size;
+        if batch_normed_attn.len() < batch_len {
+            batch_normed_attn.resize(batch_len, 0.0);
+        }
+        if batch_attn_out.len() < batch_len {
+            batch_attn_out.resize(batch_len, 0.0);
+        }
+        if batch_normed_ffn.len() < batch_len {
+            batch_normed_ffn.resize(batch_len, 0.0);
+        }
+        if batch_ffn_out.len() < batch_len {
+            batch_ffn_out.resize(batch_len, 0.0);
+        }
+
+        // Note: Buffers will be written by the operations, no need to pre-fill
+        // Only fill buffers that need zero-initialization (accumulators)
+        // batch_q, batch_k, batch_v, gate, up are outputs of GEMV - no fill needed
+        // batch_q_normed, batch_k_normed are copy destinations - no fill needed
+        // batch_attn_output is output of flash_attn - no fill needed
+        // normed_attn, attn_out, normed_ffn, ffn_out are intermediate - no fill needed
 
         // Get slices (now we own the Vecs, so no borrow conflict)
         let q = &mut batch_q[..q_len];
@@ -1059,16 +1193,10 @@ impl ForwardExecutor {
         let attn_output = &mut batch_attn_output[..q_len];
         let gate = &mut batch_gate[..gate_len];
         let up = &mut batch_up[..gate_len];
-
-        // Use local Vec for transient data to avoid arena borrow conflict
-        let mut normed_attn_vec = vec![0.0f32; n_tokens * hidden_size];
-        let mut attn_out_vec = vec![0.0f32; n_tokens * hidden_size];
-        let mut normed_ffn_vec = vec![0.0f32; n_tokens * hidden_size];
-        let mut ffn_out_vec = vec![0.0f32; n_tokens * hidden_size];
-        let normed_attn = &mut normed_attn_vec[..];
-        let attn_out = &mut attn_out_vec[..];
-        let normed_ffn = &mut normed_ffn_vec[..];
-        let ffn_out = &mut ffn_out_vec[..];
+        let normed_attn = &mut batch_normed_attn[..batch_len];
+        let attn_out = &mut batch_attn_out[..batch_len];
+        let normed_ffn = &mut batch_normed_ffn[..batch_len];
+        let ffn_out = &mut batch_ffn_out[..batch_len];
 
         // Batch attention norm
         time_op!("attn_norm", {
@@ -1314,6 +1442,10 @@ impl ForwardExecutor {
         self.batch_attn_output = batch_attn_output;
         self.batch_gate = batch_gate;
         self.batch_up = batch_up;
+        self.batch_normed_attn = batch_normed_attn;
+        self.batch_attn_out = batch_attn_out;
+        self.batch_normed_ffn = batch_normed_ffn;
+        self.batch_ffn_out = batch_ffn_out;
 
         Ok(())
     }
@@ -1728,7 +1860,10 @@ impl ForwardExecutor {
 
         if matches!(
             quant_type,
-            QuantType::Q4_K | QuantType::Q5_K | QuantType::Q6_K
+            QuantType::Q4_K
+                | QuantType::Q5_K
+                | QuantType::Q6_K
+                | QuantType::IQ4_XS
         ) {
             // Quantize hidden state
             self.quant_buf.resize(actual_hidden, QuantFormat::Q8_K);

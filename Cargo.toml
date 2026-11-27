@@ -71,7 +71,7 @@ codegen-units = 1
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 env_logger = { version = "0.11", optional = true }
-half = { version = "2.4", features = ["num-traits"] }
+half = { version = "2.4", features = ["num-traits", "use-intrinsics"] }
 log = { version = "0.4", features = ["release_max_level_off"] }
 memmap2 = "0.9"
 minijinja = "2.0"
@@ -139,3 +139,40 @@ path = "tests/check_q6k_bytes.rs"
 [[bin]]
 name = "prefill_bench"
 path = "tools/prefill_bench.rs"
+
+[[bin]]
+name = "infer-train-bench"
+path = "tools/bench.rs"
+[[bin]]
+name = "vecdot_microbench"
+path = "tools/vecdot_microbench.rs"
+
+
+[[bin]]
+name = "gemv_benchmark"
+path = "tools/gemv_benchmark.rs"
+
+[[bin]]
+name = "dim_check"
+path = "tools/dim_check.rs"
+
+
+[[bin]]
+name = "q5k_bench"
+path = "tools/q5k_bench.rs"
+
+[[bin]]
+name = "gemv_k_extent_bench"
+path = "tools/gemv_k_extent_bench.rs"
+
+[[bin]]
+name = "iq4xs_test"
+path = "tools/iq4xs_test.rs"
+
+[[bin]]
+name = "perf_compare_simple"
+path = "tools/perf_compare_simple.rs"
+
+[[bin]]
+name = "parallel_bench"
+path = "tools/parallel_bench.rs"

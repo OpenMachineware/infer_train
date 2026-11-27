@@ -360,11 +360,48 @@ pub enum OpError {
     DeviceError(String),
 }
 
-// Helper functions for FP16 conversion
+// Helper functions for FP16 conversion using NEON hardware instructions
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+pub fn fp16_to_fp32(h: u16) -> f32 {
+    // Use inline assembly for direct hardware FP16->FP32 conversion
+    // This compiles to a single fcvt instruction
+    let result: f32;
+    unsafe {
+        std::arch::asm!(
+            "fcvt {0:s}, {1:h}",
+            out(vreg) result,
+            in(vreg) h as u16,
+            options(nomem, preserves_flags)
+        );
+    }
+    result
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+pub fn fp32_to_fp16(f: f32) -> u16 {
+    // Use inline assembly for direct hardware FP32->FP16 conversion
+    let result: u16;
+    unsafe {
+        std::arch::asm!(
+            "fcvt {0:h}, {1:s}",
+            out(vreg) result,
+            in(vreg) f,
+            options(nomem, preserves_flags)
+        );
+    }
+    result
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+#[inline(always)]
 pub fn fp16_to_fp32(h: u16) -> f32 {
     half::f16::from_bits(h).to_f32()
 }
 
+#[cfg(not(target_arch = "aarch64"))]
+#[inline(always)]
 pub fn fp32_to_fp16(f: f32) -> u16 {
     half::f16::from_f32(f).to_bits()
 }

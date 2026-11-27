@@ -3,7 +3,7 @@
 
 // Linear layer (GEMV) operations for CPU inference
 
-use crate::backend::arm::{gemv, quant, vec_dot};
+use crate::backend::arm::{gemv, gemv_k_extent, quant, vec_dot};
 use crate::types::{BlockQ8_0, BlockQ8_K, QK_K, QK4_0, QK8_0, QuantType};
 
 /// Linear layer with F32 input (quantizes internally)
@@ -39,6 +39,8 @@ pub fn linear_f32(
             let mut input_q8k: Vec<BlockQ8_K> =
                 vec![unsafe { std::mem::zeroed() }; nb];
             quant::quantize_q8_k(input, &mut input_q8k);
+            // Multi-threading for medium-large GEMVs (512-4096 output)
+            let use_threads = if out_features > 512 { n_threads } else { 1 };
             unsafe {
                 gemv::gemv_q6_k_transposed(
                     weight_data,
@@ -47,7 +49,7 @@ pub fn linear_f32(
                     output,
                     out_features,
                     in_features,
-                    n_threads,
+                    use_threads,
                 );
             }
         }
@@ -56,6 +58,10 @@ pub fn linear_f32(
             let mut input_q8k: Vec<BlockQ8_K> =
                 vec![unsafe { std::mem::zeroed() }; nb];
             quant::quantize_q8_k(input, &mut input_q8k);
+            // Multi-threading for medium-large GEMVs (512-4096 output)
+            // Smaller GEMVs (K/V projections ~512-1024) may not benefit from parallelization
+            // due to thread pool overhead, but parallelization still helps overall
+            let use_threads = if out_features > 512 { n_threads } else { 1 };
             unsafe {
                 gemv::gemv_q5_k_transposed(
                     weight_data,
@@ -64,7 +70,7 @@ pub fn linear_f32(
                     output,
                     out_features,
                     in_features,
-                    n_threads,
+                    use_threads,
                 );
             }
         }
@@ -73,6 +79,8 @@ pub fn linear_f32(
             let mut input_q8k: Vec<BlockQ8_K> =
                 vec![unsafe { std::mem::zeroed() }; nb];
             quant::quantize_q8_k(input, &mut input_q8k);
+            // Multi-threading for medium-large GEMVs (512-4096 output)
+            let use_threads = if out_features > 512 { n_threads } else { 1 };
             unsafe {
                 gemv::gemv_q4_k_transposed(
                     weight_data,
@@ -81,7 +89,7 @@ pub fn linear_f32(
                     output,
                     out_features,
                     in_features,
-                    n_threads,
+                    use_threads,
                 );
             }
         }
@@ -90,6 +98,8 @@ pub fn linear_f32(
             let mut input_q80: Vec<BlockQ8_0> =
                 vec![BlockQ8_0 { d: 0, qs: [0; QK8_0] }; nb];
             quant::quantize_q8_0(input, &mut input_q80);
+            // Multi-threading for medium-large GEMVs (512-4096 output)
+            let use_threads = if out_features > 512 { n_threads } else { 1 };
             unsafe {
                 gemv::gemv_q4_0_transposed(
                     weight_data,
@@ -98,7 +108,7 @@ pub fn linear_f32(
                     output,
                     out_features,
                     in_features,
-                    n_threads,
+                    use_threads,
                 );
             }
         }
@@ -144,6 +154,8 @@ pub fn linear_q8_0(
 
     match weight_type {
         QuantType::Q4_0 => unsafe {
+            // Decode is memory-bandwidth bound, single-thread is often faster
+            let use_threads = if out_features > 512 { n_threads } else { 1 };
             gemv::gemv_q4_0_transposed(
                 weight_data,
                 weight_stride,
@@ -151,7 +163,7 @@ pub fn linear_q8_0(
                 output,
                 out_features,
                 in_features,
-                n_threads,
+                use_threads,
             );
         },
         QuantType::Q8_0 => {
@@ -193,6 +205,8 @@ pub fn linear_q8_k(
 
     match weight_type {
         QuantType::Q6_K => unsafe {
+            // Multi-threading for medium-large GEMVs (512-4096 output)
+            let use_threads = if out_features > 512 { n_threads } else { 1 };
             gemv::gemv_q6_k_transposed(
                 weight_data,
                 weight_stride,
@@ -200,10 +214,12 @@ pub fn linear_q8_k(
                 output,
                 out_features,
                 in_features,
-                n_threads,
+                use_threads,
             );
         },
         QuantType::Q5_K => unsafe {
+            // Multi-threading for medium-large GEMVs (512-4096 output)
+            let use_threads = if out_features > 512 { n_threads } else { 1 };
             gemv::gemv_q5_k_transposed(
                 weight_data,
                 weight_stride,
@@ -211,10 +227,12 @@ pub fn linear_q8_k(
                 output,
                 out_features,
                 in_features,
-                n_threads,
+                use_threads,
             );
         },
         QuantType::Q4_K => unsafe {
+            // Multi-threading for medium-large GEMVs (512-4096 output)
+            let use_threads = if out_features > 512 { n_threads } else { 1 };
             gemv::gemv_q4_k_transposed(
                 weight_data,
                 weight_stride,
@@ -222,23 +240,22 @@ pub fn linear_q8_k(
                 output,
                 out_features,
                 in_features,
-                n_threads,
+                use_threads,
             );
         },
-        QuantType::IQ4_XS => {
-            let nb = (in_features + QK_K - 1) / QK_K;
-            for i in 0..out_features {
-                let col_offset = i * weight_stride;
-                let col_blocks: &[crate::types::BlockIQ4XS] = unsafe {
-                    std::slice::from_raw_parts(
-                        weight_data.as_ptr().add(col_offset)
-                            as *const crate::types::BlockIQ4XS,
-                        nb,
-                    )
-                };
-                output[i] = vec_dot::vec_dot_iq4_xs_q8_k(col_blocks, input);
-            }
-        }
+        QuantType::IQ4_XS => unsafe {
+            // Multi-threading for medium-large GEMVs (512-4096 output)
+            let use_threads = if out_features > 512 { n_threads } else { 1 };
+            gemv::gemv_iq4_xs_transposed(
+                weight_data,
+                weight_stride,
+                input,
+                output,
+                out_features,
+                in_features,
+                use_threads,
+            );
+        },
         _ => {
             return Err(format!(
                 "Unsupported quantization type for linear_q8_k: {:?}",

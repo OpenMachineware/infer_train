@@ -38,8 +38,7 @@ struct PoolState {
     wait_cvar: Condvar,
     counter: AtomicI32,
     active: AtomicI32,
-    done: Mutex<bool>,
-    done_cvar: Condvar,
+    done: AtomicBool, // Changed from Mutex<bool> to AtomicBool for spin-wait
 }
 
 /// Persistent thread pool (llama.cpp style)
@@ -65,8 +64,7 @@ impl ThreadPool {
             wait_cvar: Condvar::new(),
             counter: AtomicI32::new(0),
             active: AtomicI32::new(0),
-            done: Mutex::new(false),
-            done_cvar: Condvar::new(),
+            done: AtomicBool::new(false),
         });
 
         if n_threads <= 1 {
@@ -81,16 +79,57 @@ impl ThreadPool {
             let s = state.clone();
             let handle = thread::spawn(move || {
                 let mut my_gen = 0usize;
+                let mut spin_count = 0usize;
+                // Track the last max_active to detect transitions
+                let mut last_max_active = i32::MAX;
+
                 loop {
-                    // Spin wait with Acquire ordering to see all updates
+                    // Spin wait for new work or shutdown
                     while s.generation.load(Ordering::Acquire) == my_gen
                         && !s.shutdown.load(Ordering::Acquire)
                     {
-                        std::hint::spin_loop();
+                        spin_count += 1;
+                        // Short spin for responsiveness, then yield to reduce CPU usage
+                        if spin_count < 100 {
+                            std::hint::spin_loop();
+                        } else if spin_count < 10000 {
+                            // After 100 spins, use condvar wait for better power efficiency
+                            let guard = s.wait_mutex.lock().unwrap();
+                            let (guard, _timeout) = s
+                                .wait_cvar
+                                .wait_timeout(
+                                    guard,
+                                    std::time::Duration::from_micros(10),
+                                )
+                                .unwrap();
+                            drop(guard);
+                        } else {
+                            // Long wait - we're idle, use longer sleep
+                            let guard = s.wait_mutex.lock().unwrap();
+                            s.wait_cvar.wait(guard).unwrap();
+                        }
                     }
+
+                    spin_count = 0; // Reset when waking up
 
                     if s.shutdown.load(Ordering::Acquire) {
                         return;
+                    }
+
+                    // New work available - update generation first
+                    my_gen = s.generation.load(Ordering::Acquire);
+
+                    // Check if this thread should participate
+                    let max_active =
+                        s.max_active.load(Ordering::Acquire) as usize;
+
+                    // If excluded and max_active decreased, this thread goes to deep sleep
+                    // This handles prefill -> decode transition
+                    if tid >= max_active {
+                        // This thread is not needed - skip this work and wait for next
+                        // The generation already changed, so just continue to next iteration
+                        // which will go back to spin-wait
+                        continue;
                     }
 
                     // Update generation with acquire barrier to see all parameters
@@ -124,9 +163,7 @@ impl ThreadPool {
 
                     // Decrement active and signal done if last thread
                     if s.active.fetch_sub(1, Ordering::AcqRel) == 1 {
-                        let mut guard = s.done.lock().unwrap();
-                        *guard = true;
-                        s.done_cvar.notify_all();
+                        s.done.store(true, Ordering::Release);
                     }
                 }
             });
@@ -167,7 +204,8 @@ impl ThreadPool {
         self.state.work_data.store(work_data as usize, Ordering::Relaxed);
         // active = max_threads (number of threads that will participate)
         self.state.active.store(max_threads as i32, Ordering::Relaxed);
-        *self.state.done.lock().unwrap() = false;
+        // Use atomic flag instead of mutex for completion signal
+        self.state.done.store(false, Ordering::Relaxed);
 
         // Now update generation to signal workers (release ensures params are visible)
         self.state.generation.store(new_gen, Ordering::Release);
@@ -189,15 +227,12 @@ impl ThreadPool {
 
         // Main thread done, decrement active and signal done if last
         if self.state.active.fetch_sub(1, Ordering::AcqRel) == 1 {
-            let mut guard = self.state.done.lock().unwrap();
-            *guard = true;
-            self.state.done_cvar.notify_all();
+            self.state.done.store(true, Ordering::Release);
         }
 
-        // Wait for completion
-        let mut guard = self.state.done.lock().unwrap();
-        while !*guard {
-            guard = self.state.done_cvar.wait(guard).unwrap();
+        // Spin wait for completion (like llama.cpp) - avoid mutex/condvar overhead
+        while !self.state.done.load(Ordering::Acquire) {
+            std::hint::spin_loop();
         }
     }
 
