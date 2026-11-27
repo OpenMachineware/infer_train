@@ -290,7 +290,7 @@ pub fn linear_q8_k_batch(
                 in_features,
                 n_tokens,
                 n_threads,
-            );
+            )?;
         }
         QuantType::Q6_K => {
             gemv::mul_mat_q6_k(
@@ -302,7 +302,7 @@ pub fn linear_q8_k_batch(
                 in_features,
                 n_tokens,
                 n_threads,
-            );
+            )?;
         }
         QuantType::Q4_K => {
             gemv::mul_mat_q4_k(
@@ -314,7 +314,7 @@ pub fn linear_q8_k_batch(
                 in_features,
                 n_tokens,
                 n_threads,
-            );
+            )?;
         }
         QuantType::IQ4_XS => {
             gemv::mul_mat_iq4_xs(
@@ -326,7 +326,7 @@ pub fn linear_q8_k_batch(
                 in_features,
                 n_tokens,
                 n_threads,
-            );
+            )?;
         }
         _ => {
             return Err(format!(
@@ -359,7 +359,7 @@ pub fn linear_q8_0_batch(
         in_features,
         n_tokens,
         n_threads,
-    );
+    )?;
     Ok(())
 }
 
@@ -471,7 +471,7 @@ pub fn linear_f32_batch(
                         in_features,
                         n_tokens,
                         n_threads,
-                    );
+                    )?;
                 }
                 QuantType::Q6_K => {
                     gemv::mul_mat_q6_k(
@@ -483,7 +483,7 @@ pub fn linear_f32_batch(
                         in_features,
                         n_tokens,
                         n_threads,
-                    );
+                    )?;
                 }
                 QuantType::Q4_K => {
                     gemv::mul_mat_q4_k(
@@ -495,7 +495,7 @@ pub fn linear_f32_batch(
                         in_features,
                         n_tokens,
                         n_threads,
-                    );
+                    )?;
                 }
                 _ => unreachable!(),
             }
@@ -573,7 +573,7 @@ pub fn linear_f32_batch(
                 in_features,
                 n_tokens,
                 n_threads,
-            );
+            )?;
         }
         _ => {
             return Err(format!(

@@ -369,7 +369,14 @@ pub fn mul_mat_q4_k(
     in_features: usize,
     n_tokens: usize,
     n_threads: usize,
-) {
+) -> Result<(), String> {
+    if n_threads <= 1 {
+        return Err(format!(
+            "GEMM requires n_threads > 1, got n_threads={}. For single-token inference, use gemv_q4_k_transposed.",
+            n_threads
+        ));
+    }
+
     let nb = in_features / QK_K;
     let row_stride = if weight_stride > 0 {
         weight_stride
@@ -377,8 +384,7 @@ pub fn mul_mat_q4_k(
         nb * std::mem::size_of::<BlockQ4_K>()
     };
 
-    // Three-path GEMM strategy based on batch size
-    if n_tokens <= TILED_MICRO && n_threads > 1 {
+    if n_tokens <= TILED_MICRO {
         // Narrow path (batch <= 16): memory-bound case
         // Process weights row by row, reusing each weight row across all tokens
         #[repr(C)]
@@ -413,7 +419,6 @@ pub fn mul_mat_q4_k(
                 work.nb,
             );
 
-            // Compute dot product for all tokens using this weight row
             for t in 0..work.n_tokens {
                 let input_slice = std::slice::from_raw_parts(
                     input_ptr.add(t * work.nb),
@@ -432,7 +437,7 @@ pub fn mul_mat_q4_k(
                 &work as *const _ as *const u8,
             );
         }
-    } else if n_tokens > TILED_MICRO && n_threads > 1 {
+    } else {
         // Standard path (batch > 16): parallel block-tiling
         // 16 tokens × 16 rows, weight reused in L1 cache
         let n_blk0 = (out_features + BLK_0 - 1) / BLK_0;
@@ -509,45 +514,12 @@ pub fn mul_mat_q4_k(
                 &work as *const _ as *const u8,
             );
         }
-    } else {
-        // Sequential fallback
-        let mut tmp = [0.0f32; BLK_0];
-
-        for token_start in (0..n_tokens).step_by(BLK_1) {
-            let token_end = (token_start + BLK_1).min(n_tokens);
-
-            for row_start in (0..out_features).step_by(BLK_0) {
-                let row_end = (row_start + BLK_0).min(out_features);
-
-                for t in token_start..token_end {
-                    let input_slice = &input[t * nb..(t + 1) * nb];
-
-                    for i_row in row_start..row_end {
-                        let row_blocks: &[BlockQ4_K] = unsafe {
-                            std::slice::from_raw_parts(
-                                weight_data.as_ptr().add(i_row * row_stride)
-                                    as *const BlockQ4_K,
-                                nb,
-                            )
-                        };
-                        tmp[i_row - row_start] =
-                            vec_dot_q4_k_q8_k(row_blocks, input_slice);
-                    }
-
-                    for i_row in row_start..row_end {
-                        output[t * out_features + i_row] =
-                            tmp[i_row - row_start];
-                    }
-                }
-            }
-        }
     }
+
+    Ok(())
 }
 
-/// Batched GEMV for Q5_K with three-path GEMM optimization:
-/// - batch <= 16 (narrow path): weight-centric, memory-bound case
-///   Process weights row by row, reusing each weight row across all tokens
-/// - batch > 16 (standard path): block-tiling for L1 cache reuse
+/// Batched GEMV for Q5_K: narrow path (batch <= 16) or block-tiling (batch > 16)
 pub fn mul_mat_q5_k(
     weight_data: &[u8],
     weight_stride: usize,
@@ -557,7 +529,14 @@ pub fn mul_mat_q5_k(
     in_features: usize,
     n_tokens: usize,
     n_threads: usize,
-) {
+) -> Result<(), String> {
+    if n_threads <= 1 {
+        return Err(format!(
+            "GEMM requires n_threads > 1, got n_threads={}. For single-token inference, use gemv_q5_k_transposed.",
+            n_threads
+        ));
+    }
+
     let nb = in_features / QK_K;
     let row_stride = if weight_stride > 0 {
         weight_stride
@@ -565,11 +544,9 @@ pub fn mul_mat_q5_k(
         nb * std::mem::size_of::<BlockQ5_K>()
     };
 
-    // Three-path GEMM strategy based on batch size
-    if n_tokens <= TILED_MICRO && n_threads > 1 {
+    if n_tokens <= TILED_MICRO {
         // Narrow path (batch <= 16): memory-bound case
         // Process weights row by row, reusing each weight row across all tokens
-        // This improves cache locality: weight row stays in L1 for all tokens
         #[repr(C)]
         struct NarrowWork {
             output_ptr: usize,
@@ -602,7 +579,6 @@ pub fn mul_mat_q5_k(
                 work.nb,
             );
 
-            // Compute dot product for all tokens using this weight row
             for t in 0..work.n_tokens {
                 let input_slice = std::slice::from_raw_parts(
                     input_ptr.add(t * work.nb),
@@ -621,7 +597,7 @@ pub fn mul_mat_q5_k(
                 &work as *const _ as *const u8,
             );
         }
-    } else if n_tokens > TILED_MICRO && n_threads > 1 {
+    } else {
         // Standard path (batch > 16): parallel block-tiling
         // 16 tokens × 16 rows, weight reused in L1 cache
         let n_blk0 = (out_features + BLK_0 - 1) / BLK_0;
@@ -698,44 +674,12 @@ pub fn mul_mat_q5_k(
                 &work as *const _ as *const u8,
             );
         }
-    } else {
-        // Sequential fallback
-        let mut tmp = [0.0f32; BLK_0];
-
-        for token_start in (0..n_tokens).step_by(BLK_1) {
-            let token_end = (token_start + BLK_1).min(n_tokens);
-
-            for row_start in (0..out_features).step_by(BLK_0) {
-                let row_end = (row_start + BLK_0).min(out_features);
-
-                for t in token_start..token_end {
-                    let input_slice = &input[t * nb..(t + 1) * nb];
-
-                    for i_row in row_start..row_end {
-                        let row_blocks: &[BlockQ5_K] = unsafe {
-                            std::slice::from_raw_parts(
-                                weight_data.as_ptr().add(i_row * row_stride)
-                                    as *const BlockQ5_K,
-                                nb,
-                            )
-                        };
-                        tmp[i_row - row_start] =
-                            vec_dot_q5_k_q8_k(row_blocks, input_slice);
-                    }
-
-                    for i_row in row_start..row_end {
-                        output[t * out_features + i_row] =
-                            tmp[i_row - row_start];
-                    }
-                }
-            }
-        }
     }
+
+    Ok(())
 }
 
-/// Batched GEMV for Q6_K with three-path GEMM optimization:
-/// - batch <= 16 (narrow path): weight-centric, memory-bound case
-/// - batch > 16 (standard path): block-tiling for L1 cache reuse
+/// Batched GEMV for Q6_K: narrow path (batch <= 16) or block-tiling (batch > 16)
 pub fn mul_mat_q6_k(
     weight_data: &[u8],
     weight_stride: usize,
@@ -745,7 +689,14 @@ pub fn mul_mat_q6_k(
     in_features: usize,
     n_tokens: usize,
     n_threads: usize,
-) {
+) -> Result<(), String> {
+    if n_threads <= 1 {
+        return Err(format!(
+            "GEMM requires n_threads > 1, got n_threads={}. For single-token inference, use gemv_q6_k_transposed.",
+            n_threads
+        ));
+    }
+
     let nb = in_features / QK_K;
     let row_stride = if weight_stride > 0 {
         weight_stride
@@ -753,8 +704,7 @@ pub fn mul_mat_q6_k(
         nb * std::mem::size_of::<BlockQ6_K>()
     };
 
-    // Three-path GEMM strategy based on batch size
-    if n_tokens <= TILED_MICRO && n_threads > 1 {
+    if n_tokens <= TILED_MICRO {
         // Narrow path (batch <= 16): memory-bound case
         // Process weights row by row, reusing each weight row across all tokens
         #[repr(C)]
@@ -789,7 +739,6 @@ pub fn mul_mat_q6_k(
                 work.nb,
             );
 
-            // Compute dot product for all tokens using this weight row
             for t in 0..work.n_tokens {
                 let input_slice = std::slice::from_raw_parts(
                     input_ptr.add(t * work.nb),
@@ -808,7 +757,7 @@ pub fn mul_mat_q6_k(
                 &work as *const _ as *const u8,
             );
         }
-    } else if n_tokens > TILED_MICRO && n_threads > 1 {
+    } else {
         // Standard path (batch > 16): parallel block-tiling
         // 16 tokens × 16 rows, weight reused in L1 cache
         let n_blk0 = (out_features + BLK_0 - 1) / BLK_0;
@@ -885,44 +834,12 @@ pub fn mul_mat_q6_k(
                 &work as *const _ as *const u8,
             );
         }
-    } else {
-        // Sequential fallback
-        let mut tmp = [0.0f32; BLK_0];
-
-        for token_start in (0..n_tokens).step_by(BLK_1) {
-            let token_end = (token_start + BLK_1).min(n_tokens);
-
-            for row_start in (0..out_features).step_by(BLK_0) {
-                let row_end = (row_start + BLK_0).min(out_features);
-
-                for t in token_start..token_end {
-                    let input_slice = &input[t * nb..(t + 1) * nb];
-
-                    for i_row in row_start..row_end {
-                        let row_blocks: &[BlockQ6_K] = unsafe {
-                            std::slice::from_raw_parts(
-                                weight_data.as_ptr().add(i_row * row_stride)
-                                    as *const BlockQ6_K,
-                                nb,
-                            )
-                        };
-                        tmp[i_row - row_start] =
-                            vec_dot_q6_k_q8_k(row_blocks, input_slice);
-                    }
-
-                    for i_row in row_start..row_end {
-                        output[t * out_features + i_row] =
-                            tmp[i_row - row_start];
-                    }
-                }
-            }
-        }
     }
+
+    Ok(())
 }
 
-/// Batched GEMV for IQ4_XS with three-path GEMM optimization:
-/// - batch <= 16 (narrow path): weight-centric, memory-bound case
-/// - batch > 16 (standard path): block-tiling for L1 cache reuse
+/// Batched GEMV for IQ4_XS: narrow path (batch <= 16) or block-tiling (batch > 16)
 pub fn mul_mat_iq4_xs(
     weight_data: &[u8],
     weight_stride: usize,
@@ -932,7 +849,14 @@ pub fn mul_mat_iq4_xs(
     in_features: usize,
     n_tokens: usize,
     n_threads: usize,
-) {
+) -> Result<(), String> {
+    if n_threads <= 1 {
+        return Err(format!(
+            "GEMM requires n_threads > 1, got n_threads={}. For single-token inference, use gemv_iq4_xs_transposed.",
+            n_threads
+        ));
+    }
+
     let nb = in_features / QK_K;
     let row_stride = if weight_stride > 0 {
         weight_stride
@@ -940,8 +864,7 @@ pub fn mul_mat_iq4_xs(
         nb * std::mem::size_of::<BlockIQ4XS>()
     };
 
-    // Three-path GEMM strategy based on batch size
-    if n_tokens <= TILED_MICRO && n_threads > 1 {
+    if n_tokens <= TILED_MICRO {
         // Narrow path (batch <= 16): memory-bound case
         // Process weights row by row, reusing each weight row across all tokens
         #[repr(C)]
@@ -976,7 +899,6 @@ pub fn mul_mat_iq4_xs(
                 work.nb,
             );
 
-            // Compute dot product for all tokens using this weight row
             for t in 0..work.n_tokens {
                 let input_slice = std::slice::from_raw_parts(
                     input_ptr.add(t * work.nb),
@@ -995,7 +917,7 @@ pub fn mul_mat_iq4_xs(
                 &work as *const _ as *const u8,
             );
         }
-    } else if n_tokens > TILED_MICRO && n_threads > 1 {
+    } else {
         // Standard path (batch > 16): parallel block-tiling
         // 16 tokens × 16 rows, weight reused in L1 cache
         let n_blk0 = (out_features + BLK_0 - 1) / BLK_0;
@@ -1072,44 +994,15 @@ pub fn mul_mat_iq4_xs(
                 &work as *const _ as *const u8,
             );
         }
-    } else {
-        // Sequential fallback
-        let mut tmp = [0.0f32; BLK_0];
-
-        for token_start in (0..n_tokens).step_by(BLK_1) {
-            let token_end = (token_start + BLK_1).min(n_tokens);
-
-            for row_start in (0..out_features).step_by(BLK_0) {
-                let row_end = (row_start + BLK_0).min(out_features);
-
-                for t in token_start..token_end {
-                    let input_slice = &input[t * nb..(t + 1) * nb];
-
-                    for i_row in row_start..row_end {
-                        let row_blocks: &[BlockIQ4XS] = unsafe {
-                            std::slice::from_raw_parts(
-                                weight_data.as_ptr().add(i_row * row_stride)
-                                    as *const BlockIQ4XS,
-                                nb,
-                            )
-                        };
-                        tmp[i_row - row_start] =
-                            vec_dot_iq4_xs_q8_k(row_blocks, input_slice);
-                    }
-
-                    for i_row in row_start..row_end {
-                        output[t * out_features + i_row] =
-                            tmp[i_row - row_start];
-                    }
-                }
-            }
-        }
     }
+
+    Ok(())
 }
 
 /// Batched GEMV for Q4_0 with three-path GEMM optimization:
 /// - batch <= 16 (narrow path): weight-centric, memory-bound case
 /// - batch > 16 (standard path): block-tiling for L1 cache reuse
+/// Batched GEMV for Q4_0: narrow path (batch <= 16) or block-tiling (batch > 16)
 pub fn mul_mat_q4_0(
     weight_data: &[u8],
     weight_stride: usize,
@@ -1119,16 +1012,18 @@ pub fn mul_mat_q4_0(
     in_features: usize,
     n_tokens: usize,
     n_threads: usize,
-) {
+) -> Result<(), String> {
+    if n_threads <= 1 {
+        return Err(format!(
+            "GEMM requires n_threads > 1, got n_threads={}. For single-token inference, use gemv_q4_0_transposed.",
+            n_threads
+        ));
+    }
+
     let nb = in_features / QK4_0;
     let row_stride = weight_stride;
 
-    // Q4_0 uses QK4_0 = 32, not QK_K = 256
-    // For simplicity, we use the same threshold but adjust for the different block size
-    let tiled_micro_q40 = TILED_MICRO; // Keep same threshold
-
-    // Three-path GEMM strategy based on batch size
-    if n_tokens <= tiled_micro_q40 && n_threads > 1 {
+    if n_tokens <= TILED_MICRO {
         // Narrow path (batch <= 16): memory-bound case
         // Process weights row by row, reusing each weight row across all tokens
         #[repr(C)]
@@ -1163,7 +1058,6 @@ pub fn mul_mat_q4_0(
                 work.nb,
             );
 
-            // Compute dot product for all tokens using this weight row
             for t in 0..work.n_tokens {
                 let input_slice = std::slice::from_raw_parts(
                     input_ptr.add(t * work.nb),
@@ -1182,7 +1076,7 @@ pub fn mul_mat_q4_0(
                 &work as *const _ as *const u8,
             );
         }
-    } else if n_tokens > tiled_micro_q40 && n_threads > 1 {
+    } else {
         // Standard path (batch > 16): parallel block-tiling
         // 16 tokens × 16 rows, weight reused in L1 cache
         let n_blk0 = (out_features + BLK_0 - 1) / BLK_0;
@@ -1259,37 +1153,7 @@ pub fn mul_mat_q4_0(
                 &work as *const _ as *const u8,
             );
         }
-    } else {
-        // Sequential fallback
-        let mut tmp = [0.0f32; BLK_0];
-
-        for token_start in (0..n_tokens).step_by(BLK_1) {
-            let token_end = (token_start + BLK_1).min(n_tokens);
-
-            for row_start in (0..out_features).step_by(BLK_0) {
-                let row_end = (row_start + BLK_0).min(out_features);
-
-                for t in token_start..token_end {
-                    let input_slice = &input[t * nb..(t + 1) * nb];
-
-                    for i_row in row_start..row_end {
-                        let row_blocks: &[BlockQ4_0] = unsafe {
-                            std::slice::from_raw_parts(
-                                weight_data.as_ptr().add(i_row * row_stride)
-                                    as *const BlockQ4_0,
-                                nb,
-                            )
-                        };
-                        tmp[i_row - row_start] =
-                            vec_dot_q4_0_q8_0(row_blocks, input_slice);
-                    }
-
-                    for i_row in row_start..row_end {
-                        output[t * out_features + i_row] =
-                            tmp[i_row - row_start];
-                    }
-                }
-            }
-        }
     }
+
+    Ok(())
 }
