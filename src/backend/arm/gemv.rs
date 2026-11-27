@@ -387,6 +387,7 @@ pub fn mul_mat_q4_k(
     if n_tokens <= TILED_MICRO {
         // Narrow path (batch <= 16): memory-bound case
         // Process weights row by row, reusing each weight row across all tokens
+        // This is optimal for memory bandwidth as each weight row is read once
         #[repr(C)]
         struct NarrowWork {
             output_ptr: usize,

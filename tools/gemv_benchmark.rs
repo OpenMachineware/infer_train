@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 use infer_train::backend::arm::{
     gemv::{
         gemv_q4_0_transposed, gemv_q4_k_transposed, gemv_q5_k_transposed,
-        gemv_q6_k_transposed,
+        gemv_q6_k_transposed, mul_mat_q4_0, mul_mat_q4_k, mul_mat_q5_k,
+        mul_mat_q6_k,
     },
     vec_dot::{
         vec_dot_q4_0_q8_0, vec_dot_q4_k_q8_k, vec_dot_q5_k_q8_k,
@@ -52,10 +53,10 @@ impl BenchmarkResult {
     }
 }
 
-/// 计算GFLOPS
+/// 计算GFLOPS (GEMV/GEMM通用)
 fn calc_gflops(m: usize, n: usize, k: usize, time_us: f64) -> f64 {
-    // GEMV: m输出 × k输入 × 2操作(乘加)
-    let flops = 2.0 * (m as f64) * (k as f64);
+    // GEMM: m×n输出 × k输入 × 2操作(乘加)
+    let flops = 2.0 * (m as f64) * (n as f64) * (k as f64);
     flops / (time_us * 1e-6) / 1e9
 }
 
@@ -430,6 +431,287 @@ unsafe fn bench_gemv_q6_k(
     }
 }
 
+// ============================================================================
+// GEMM (batch > 1) 性能测试
+// ============================================================================
+
+/// 测量GEMM Q4_K性能
+unsafe fn bench_mul_mat_q4_k(
+    in_features: usize,
+    out_features: usize,
+    n_tokens: usize,
+    n_iters: usize,
+    n_threads: usize,
+) -> BenchmarkResult {
+    let nb = (in_features + QK_K - 1) / QK_K;
+    let row_stride = nb * std::mem::size_of::<BlockQ4_K>();
+
+    // 输入: n_tokens × nb blocks
+    let input: Vec<BlockQ8_K> =
+        (0..n_tokens).flat_map(|t| init_q8_k(nb, 42 + t as u64)).collect();
+
+    // 权重: out_features × nb blocks
+    let mut weight: Vec<u8> = vec![0u8; out_features * row_stride];
+    for (i, w) in weight.iter_mut().enumerate() {
+        *w = ((i + 1) % 256) as u8;
+    }
+
+    // 输出: n_tokens × out_features
+    let mut output: Vec<f32> = vec![0.0f32; n_tokens * out_features];
+
+    // Warmup
+    for _ in 0..50 {
+        mul_mat_q4_k(
+            &weight,
+            row_stride,
+            &input,
+            &mut output,
+            out_features,
+            in_features,
+            n_tokens,
+            n_threads,
+        )
+        .unwrap();
+    }
+
+    // Measure
+    let start = Instant::now();
+    for _ in 0..n_iters {
+        mul_mat_q4_k(
+            &weight,
+            row_stride,
+            &input,
+            &mut output,
+            out_features,
+            in_features,
+            n_tokens,
+            n_threads,
+        )
+        .unwrap();
+        black_box(&output);
+    }
+    let elapsed = start.elapsed();
+
+    let us_per_iter = elapsed.as_micros() as f64 / n_iters as f64;
+    let gflops = calc_gflops(out_features, n_tokens, in_features, us_per_iter);
+
+    BenchmarkResult {
+        name: format!(
+            "GEMM Q4_K {}x{}x{}",
+            n_tokens, out_features, in_features
+        ),
+        total_time: elapsed,
+        n_iters,
+        ns_per_iter: us_per_iter * 1000.0,
+        us_per_iter,
+        gflops,
+    }
+}
+
+/// 测量GEMM Q5_K性能
+unsafe fn bench_mul_mat_q5_k(
+    in_features: usize,
+    out_features: usize,
+    n_tokens: usize,
+    n_iters: usize,
+    n_threads: usize,
+) -> BenchmarkResult {
+    let nb = (in_features + QK_K - 1) / QK_K;
+    let row_stride = nb * std::mem::size_of::<BlockQ5_K>();
+
+    let input: Vec<BlockQ8_K> =
+        (0..n_tokens).flat_map(|t| init_q8_k(nb, 42 + t as u64)).collect();
+
+    let mut weight: Vec<u8> = vec![0u8; out_features * row_stride];
+    for (i, w) in weight.iter_mut().enumerate() {
+        *w = ((i + 1) % 256) as u8;
+    }
+
+    let mut output: Vec<f32> = vec![0.0f32; n_tokens * out_features];
+
+    for _ in 0..50 {
+        mul_mat_q5_k(
+            &weight,
+            row_stride,
+            &input,
+            &mut output,
+            out_features,
+            in_features,
+            n_tokens,
+            n_threads,
+        )
+        .unwrap();
+    }
+
+    let start = Instant::now();
+    for _ in 0..n_iters {
+        mul_mat_q5_k(
+            &weight,
+            row_stride,
+            &input,
+            &mut output,
+            out_features,
+            in_features,
+            n_tokens,
+            n_threads,
+        )
+        .unwrap();
+        black_box(&output);
+    }
+    let elapsed = start.elapsed();
+
+    let us_per_iter = elapsed.as_micros() as f64 / n_iters as f64;
+    let gflops = calc_gflops(out_features, n_tokens, in_features, us_per_iter);
+
+    BenchmarkResult {
+        name: format!(
+            "GEMM Q5_K {}x{}x{}",
+            n_tokens, out_features, in_features
+        ),
+        total_time: elapsed,
+        n_iters,
+        ns_per_iter: us_per_iter * 1000.0,
+        us_per_iter,
+        gflops,
+    }
+}
+
+/// 测量GEMM Q6_K性能
+unsafe fn bench_mul_mat_q6_k(
+    in_features: usize,
+    out_features: usize,
+    n_tokens: usize,
+    n_iters: usize,
+    n_threads: usize,
+) -> BenchmarkResult {
+    let nb = (in_features + QK_K - 1) / QK_K;
+    let row_stride = nb * std::mem::size_of::<BlockQ6_K>();
+
+    let input: Vec<BlockQ8_K> =
+        (0..n_tokens).flat_map(|t| init_q8_k(nb, 42 + t as u64)).collect();
+
+    let mut weight: Vec<u8> = vec![0u8; out_features * row_stride];
+    for (i, w) in weight.iter_mut().enumerate() {
+        *w = ((i + 1) % 256) as u8;
+    }
+
+    let mut output: Vec<f32> = vec![0.0f32; n_tokens * out_features];
+
+    for _ in 0..50 {
+        mul_mat_q6_k(
+            &weight,
+            row_stride,
+            &input,
+            &mut output,
+            out_features,
+            in_features,
+            n_tokens,
+            n_threads,
+        )
+        .unwrap();
+    }
+
+    let start = Instant::now();
+    for _ in 0..n_iters {
+        mul_mat_q6_k(
+            &weight,
+            row_stride,
+            &input,
+            &mut output,
+            out_features,
+            in_features,
+            n_tokens,
+            n_threads,
+        )
+        .unwrap();
+        black_box(&output);
+    }
+    let elapsed = start.elapsed();
+
+    let us_per_iter = elapsed.as_micros() as f64 / n_iters as f64;
+    let gflops = calc_gflops(out_features, n_tokens, in_features, us_per_iter);
+
+    BenchmarkResult {
+        name: format!(
+            "GEMM Q6_K {}x{}x{}",
+            n_tokens, out_features, in_features
+        ),
+        total_time: elapsed,
+        n_iters,
+        ns_per_iter: us_per_iter * 1000.0,
+        us_per_iter,
+        gflops,
+    }
+}
+
+/// 测量GEMM Q4_0性能
+unsafe fn bench_mul_mat_q4_0(
+    in_features: usize,
+    out_features: usize,
+    n_tokens: usize,
+    n_iters: usize,
+    n_threads: usize,
+) -> BenchmarkResult {
+    let nb = (in_features + QK4_0 - 1) / QK4_0;
+    let row_stride = nb * std::mem::size_of::<BlockQ4_0>();
+
+    let input: Vec<BlockQ8_0> =
+        (0..n_tokens).flat_map(|t| init_q8_0(nb, 42 + t as u64)).collect();
+
+    let mut weight: Vec<u8> = vec![0u8; out_features * row_stride];
+    for (i, w) in weight.iter_mut().enumerate() {
+        *w = ((i + 1) % 256) as u8;
+    }
+
+    let mut output: Vec<f32> = vec![0.0f32; n_tokens * out_features];
+
+    for _ in 0..50 {
+        mul_mat_q4_0(
+            &weight,
+            row_stride,
+            &input,
+            &mut output,
+            out_features,
+            in_features,
+            n_tokens,
+            n_threads,
+        )
+        .unwrap();
+    }
+
+    let start = Instant::now();
+    for _ in 0..n_iters {
+        mul_mat_q4_0(
+            &weight,
+            row_stride,
+            &input,
+            &mut output,
+            out_features,
+            in_features,
+            n_tokens,
+            n_threads,
+        )
+        .unwrap();
+        black_box(&output);
+    }
+    let elapsed = start.elapsed();
+
+    let us_per_iter = elapsed.as_micros() as f64 / n_iters as f64;
+    let gflops = calc_gflops(out_features, n_tokens, in_features, us_per_iter);
+
+    BenchmarkResult {
+        name: format!(
+            "GEMM Q4_0 {}x{}x{}",
+            n_tokens, out_features, in_features
+        ),
+        total_time: elapsed,
+        n_iters,
+        ns_per_iter: us_per_iter * 1000.0,
+        us_per_iter,
+        gflops,
+    }
+}
+
 fn main() {
     println!("=== CPU GEMV/GEMM 算子性能测试 ===");
     println!("目标：每种格式每种尺寸都必须100%+超过llama.cpp");
@@ -527,21 +809,52 @@ fn main() {
     }
 
     println!();
-    println!("=== Part 3: Small n_rows (narrow path) ===");
-    println!(
-        "Testing n_rows = 1, 2, 4, 8, 16 to verify narrow path performance"
-    );
+
+    // ============================================================
+    // Part 3: GEMM prefill (batch >= 2) 性能
+    // ============================================================
+    println!("=== Part 3: GEMM prefill 性能 ===");
+    println!("测试不同batch size的GEMM性能");
+    println!("narrow path (batch <= 16) vs standard path (batch > 16)");
     println!();
 
-    // Test with small n_rows values (narrow path regime)
-    // llama.cpp uses k_extent optimization for n_rows <= 16
-    let small_rows = [1, 2, 4, 8, 16];
-    let n_iters_small = 5000;
+    // 测试不同的batch size
+    let batch_sizes = [2, 4, 8, 16, 32, 64, 128, 256];
+    let n_iters_gemm = 100;
 
     unsafe {
-        for &n_rows in &small_rows {
-            println!("--- n_rows = {} ---", n_rows);
-            bench_gemv_q5_k(4096, n_rows, n_iters_small, 1).print(); // single thread
+        println!("--- Q5_K GEMM 1024x1024 (典型K/V投影尺寸) ---");
+        for &n_tokens in &batch_sizes {
+            bench_mul_mat_q5_k(1024, 1024, n_tokens, n_iters_gemm, n_threads)
+                .print();
+        }
+
+        println!();
+        println!("--- Q5_K GEMM 1024x2048 (典型Q投影尺寸) ---");
+        for &n_tokens in &batch_sizes {
+            bench_mul_mat_q5_k(1024, 2048, n_tokens, n_iters_gemm, n_threads)
+                .print();
+        }
+
+        println!();
+        println!("--- Q5_K GEMM 1024x3072 (典型FFN尺寸) ---");
+        for &n_tokens in &batch_sizes {
+            bench_mul_mat_q5_k(1024, 3072, n_tokens, n_iters_gemm, n_threads)
+                .print();
+        }
+
+        println!();
+        println!("--- Q4_K GEMM 1024x2048 ---");
+        for &n_tokens in &batch_sizes {
+            bench_mul_mat_q4_k(1024, 2048, n_tokens, n_iters_gemm, n_threads)
+                .print();
+        }
+
+        println!();
+        println!("--- Q6_K GEMM 1024x2048 ---");
+        for &n_tokens in &batch_sizes {
+            bench_mul_mat_q6_k(1024, 2048, n_tokens, n_iters_gemm, n_threads)
+                .print();
         }
     }
 
