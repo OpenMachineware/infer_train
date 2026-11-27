@@ -3,7 +3,7 @@
 
 // Linear layer (GEMV) operations for CPU inference
 
-use crate::backend::arm::{gemv, gemv_k_extent, quant, vec_dot};
+use crate::backend::arm::{gemv, quant, vec_dot};
 use crate::types::{BlockQ8_0, BlockQ8_K, QK_K, QK4_0, QK8_0, QuantType};
 
 /// Linear layer with F32 input (quantizes internally)

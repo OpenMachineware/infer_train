@@ -5,7 +5,7 @@
 // Based on llama.cpp's narrow path in tiled.cpp
 
 use crate::types::fp16_to_fp32;
-use crate::types::{BlockQ4_K, BlockQ5_K, BlockQ6_K, BlockQ8_K, QK_K};
+use crate::types::{BlockQ5_K, BlockQ6_K, BlockQ8_K, QK_K};
 use std::arch::aarch64::*;
 
 /// Macro for inline SDOT instruction (zero function call overhead)
