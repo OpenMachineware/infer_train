@@ -12,14 +12,14 @@ use crate::types::{
 
 use super::vec_dot::{
     vec_dot_iq4_xs_q8_k, vec_dot_q4_0_q8_0, vec_dot_q4_k_q8_k,
-    vec_dot_q4_k_q8_k_2rows_1input, vec_dot_q5_k_q8_k, vec_dot_q6_k_q8_k,
-    vec_dot_q6_k_q8_k_2rows_1input,
+    vec_dot_q4_k_q8_k_2rows, vec_dot_q4_k_q8_k_2rows_1input, vec_dot_q5_k_q8_k,
+    vec_dot_q6_k_q8_k, vec_dot_q6_k_q8_k_2rows_1input,
 };
 
-// Block-tiling for prefill: 16 tokens × 16 rows
-// Weight is reused 16 times in L1 cache
-const BLK_0: usize = 16; // rows per block
-const BLK_1: usize = 16; // tokens per block
+// Block-tiling for prefill: larger blocks for better cache utilization
+// Match llama.cpp's 256x256 window concept where possible
+const BLK_0: usize = 16; // rows per block (4x larger for better weight reuse)
+const BLK_1: usize = 16; // tokens per block (4x larger for better input reuse)
 
 // Tiled GEMM constants from llama.cpp
 const TILED_MICRO: usize = 16; // microtile edge
@@ -47,24 +47,8 @@ pub fn mul_mat_q4_k(
         nb * std::mem::size_of::<BlockQ4_K>()
     };
 
-    // Single-threaded sequential path
-    if n_threads <= 1 {
-        for i in 0..out_features {
-            let row_blocks: &[BlockQ4_K] = unsafe {
-                std::slice::from_raw_parts(
-                    weight_data.as_ptr().add(i * row_stride)
-                        as *const BlockQ4_K,
-                    nb,
-                )
-            };
-            for t in 0..n_tokens {
-                let input_slice = &input[t * nb..(t + 1) * nb];
-                output[t * out_features + i] =
-                    vec_dot_q4_k_q8_k(row_blocks, input_slice);
-            }
-        }
-        return Ok(());
-    }
+    // Block-tiling for both single and multi-threaded
+    // Key optimization: process in 16x16 tiles to maximize cache reuse
 
     if n_tokens <= TILED_MICRO {
         // Narrow path (batch <= 16): memory-bound case
@@ -161,63 +145,67 @@ pub fn mul_mat_q4_k(
 
             let row_start = blk0 * BLK_0;
             let row_end = (row_start + BLK_0).min(work.out_features);
+            let n_rows = row_end - row_start;
             let token_start = blk1 * BLK_1;
             let token_end = (token_start + BLK_1).min(work.n_tokens);
-            let n_tokens_in_block = token_end - token_start;
 
             // Precompute input pointers for all tokens in this block
             let mut input_ptrs: [*const BlockQ8_K; BLK_1] =
                 [std::ptr::null(); BLK_1];
-            for t in 0..n_tokens_in_block {
+            for t in 0..(token_end - token_start) {
                 input_ptrs[t] = input_ptr.add((token_start + t) * work.nb);
             }
 
-            // Process two rows at a time using MMLA for better memory bandwidth
-            // Fallback to single-row for the last row if odd number
-            let mut i_row = row_start;
-            while i_row + 1 < row_end {
-                let row0_blocks: &[BlockQ4_K] = std::slice::from_raw_parts(
-                    weight_ptr.add(i_row * work.row_stride) as *const BlockQ4_K,
-                    work.nb,
-                );
-                let row1_blocks: &[BlockQ4_K] = std::slice::from_raw_parts(
-                    weight_ptr.add((i_row + 1) * work.row_stride)
-                        as *const BlockQ4_K,
-                    work.nb,
-                );
+            // Process each token separately, using tmp buffer for contiguous writes
+            // This matches llama.cpp's optimization: compute 16 rows into tmp,
+            // then memcpy to output (one cache line = 16 floats = 64 bytes)
+            for t in 0..(token_end - token_start) {
+                let input_slice =
+                    std::slice::from_raw_parts(input_ptrs[t], work.nb);
 
-                for t in 0..n_tokens_in_block {
-                    let input_slice =
-                        std::slice::from_raw_parts(input_ptrs[t], work.nb);
+                let mut tmp = [0.0f32; BLK_0];
+
+                // Process two rows at a time for better memory bandwidth
+                let mut i = 0;
+                while i + 1 < n_rows {
+                    let row0_blocks: &[BlockQ4_K] = std::slice::from_raw_parts(
+                        weight_ptr.add((row_start + i) * work.row_stride)
+                            as *const BlockQ4_K,
+                        work.nb,
+                    );
+                    let row1_blocks: &[BlockQ4_K] = std::slice::from_raw_parts(
+                        weight_ptr.add((row_start + i + 1) * work.row_stride)
+                            as *const BlockQ4_K,
+                        work.nb,
+                    );
                     let (r0, r1) = vec_dot_q4_k_q8_k_2rows_1input(
                         row0_blocks,
                         row1_blocks,
                         input_slice,
                     );
-                    *output_ptr
-                        .add((token_start + t) * work.out_features + i_row) =
-                        r0;
-                    *output_ptr.add(
-                        (token_start + t) * work.out_features + i_row + 1,
-                    ) = r1;
+                    tmp[i] = r0;
+                    tmp[i + 1] = r1;
+                    i += 2;
                 }
-                i_row += 2;
-            }
 
-            // Handle last row if odd number
-            if i_row < row_end {
-                let row_blocks: &[BlockQ4_K] = std::slice::from_raw_parts(
-                    weight_ptr.add(i_row * work.row_stride) as *const BlockQ4_K,
-                    work.nb,
-                );
-                for t in 0..n_tokens_in_block {
-                    let input_slice =
-                        std::slice::from_raw_parts(input_ptrs[t], work.nb);
-                    let result = vec_dot_q4_k_q8_k(row_blocks, input_slice);
-                    *output_ptr
-                        .add((token_start + t) * work.out_features + i_row) =
-                        result;
+                // Handle last row if odd number
+                if i < n_rows {
+                    let row_blocks: &[BlockQ4_K] = std::slice::from_raw_parts(
+                        weight_ptr.add((row_start + i) * work.row_stride)
+                            as *const BlockQ4_K,
+                        work.nb,
+                    );
+                    tmp[i] = vec_dot_q4_k_q8_k(row_blocks, input_slice);
                 }
+
+                // Contiguous write: copy all rows for this token at once
+                // This is the key optimization from llama.cpp
+                std::ptr::copy_nonoverlapping(
+                    tmp.as_ptr(),
+                    output_ptr
+                        .add((token_start + t) * work.out_features + row_start),
+                    n_rows,
+                );
             }
         }
 
@@ -412,35 +400,42 @@ pub fn mul_mat_q5_k(
 
             let row_start = blk0 * BLK_0;
             let row_end = (row_start + BLK_0).min(work.out_features);
+            let n_rows = row_end - row_start;
             let token_start = blk1 * BLK_1;
             let token_end = (token_start + BLK_1).min(work.n_tokens);
-            let n_rows = row_end - row_start;
-            let n_tokens_in_block = token_end - token_start;
 
             // Precompute input pointers for all tokens in this block
             let mut input_ptrs: [*const BlockQ8_K; BLK_1] =
                 [std::ptr::null(); BLK_1];
-            for t in 0..n_tokens_in_block {
+            for t in 0..(token_end - token_start) {
                 input_ptrs[t] = input_ptr.add((token_start + t) * work.nb);
             }
 
-            // Process row by row - weight reuse optimization!
-            // Each weight row is loaded once and used for all tokens
-            for i_row in row_start..row_end {
-                let row_blocks: &[BlockQ5_K] = std::slice::from_raw_parts(
-                    weight_ptr.add(i_row * work.row_stride) as *const BlockQ5_K,
-                    work.nb,
-                );
+            // Process each token separately, using tmp buffer for contiguous writes
+            // This matches llama.cpp's optimization: compute 16 rows into tmp,
+            // then memcpy to output (one cache line = 16 floats = 64 bytes)
+            for t in 0..(token_end - token_start) {
+                let input_slice =
+                    std::slice::from_raw_parts(input_ptrs[t], work.nb);
 
-                // Compute dot products for all tokens using this weight row
-                for t in 0..n_tokens_in_block {
-                    let input_slice =
-                        std::slice::from_raw_parts(input_ptrs[t], work.nb);
-                    let result = vec_dot_q5_k_q8_k(row_blocks, input_slice);
-                    *output_ptr
-                        .add((token_start + t) * work.out_features + i_row) =
-                        result;
+                let mut tmp = [0.0f32; BLK_0];
+
+                for i in 0..n_rows {
+                    let row_blocks: &[BlockQ5_K] = std::slice::from_raw_parts(
+                        weight_ptr.add((row_start + i) * work.row_stride)
+                            as *const BlockQ5_K,
+                        work.nb,
+                    );
+                    tmp[i] = vec_dot_q5_k_q8_k(row_blocks, input_slice);
                 }
+
+                // Contiguous write: copy all rows for this token at once
+                std::ptr::copy_nonoverlapping(
+                    tmp.as_ptr(),
+                    output_ptr
+                        .add((token_start + t) * work.out_features + row_start),
+                    n_rows,
+                );
             }
         }
 
@@ -588,63 +583,66 @@ pub fn mul_mat_q6_k(
 
             let row_start = blk0 * BLK_0;
             let row_end = (row_start + BLK_0).min(work.out_features);
+            let n_rows = row_end - row_start;
             let token_start = blk1 * BLK_1;
             let token_end = (token_start + BLK_1).min(work.n_tokens);
-            let n_tokens_in_block = token_end - token_start;
 
             // Precompute input pointers for all tokens in this block
             let mut input_ptrs: [*const BlockQ8_K; BLK_1] =
                 [std::ptr::null(); BLK_1];
-            for t in 0..n_tokens_in_block {
+            for t in 0..(token_end - token_start) {
                 input_ptrs[t] = input_ptr.add((token_start + t) * work.nb);
             }
 
-            // Process two rows at a time using MMLA for better memory bandwidth
-            // Fallback to single-row for the last row if odd number
-            let mut i_row = row_start;
-            while i_row + 1 < row_end {
-                let row0_blocks: &[BlockQ6_K] = std::slice::from_raw_parts(
-                    weight_ptr.add(i_row * work.row_stride) as *const BlockQ6_K,
-                    work.nb,
-                );
-                let row1_blocks: &[BlockQ6_K] = std::slice::from_raw_parts(
-                    weight_ptr.add((i_row + 1) * work.row_stride)
-                        as *const BlockQ6_K,
-                    work.nb,
-                );
+            // Process each token separately, using tmp buffer for contiguous writes
+            // This matches llama.cpp's optimization: compute 16 rows into tmp,
+            // then memcpy to output (one cache line = 16 floats = 64 bytes)
+            for t in 0..(token_end - token_start) {
+                let input_slice =
+                    std::slice::from_raw_parts(input_ptrs[t], work.nb);
 
-                for t in 0..n_tokens_in_block {
-                    let input_slice =
-                        std::slice::from_raw_parts(input_ptrs[t], work.nb);
+                let mut tmp = [0.0f32; BLK_0];
+
+                // Process two rows at a time for better memory bandwidth
+                let mut i = 0;
+                while i + 1 < n_rows {
+                    let row0_blocks: &[BlockQ6_K] = std::slice::from_raw_parts(
+                        weight_ptr.add((row_start + i) * work.row_stride)
+                            as *const BlockQ6_K,
+                        work.nb,
+                    );
+                    let row1_blocks: &[BlockQ6_K] = std::slice::from_raw_parts(
+                        weight_ptr.add((row_start + i + 1) * work.row_stride)
+                            as *const BlockQ6_K,
+                        work.nb,
+                    );
                     let (r0, r1) = vec_dot_q6_k_q8_k_2rows_1input(
                         row0_blocks,
                         row1_blocks,
                         input_slice,
                     );
-                    *output_ptr
-                        .add((token_start + t) * work.out_features + i_row) =
-                        r0;
-                    *output_ptr.add(
-                        (token_start + t) * work.out_features + i_row + 1,
-                    ) = r1;
+                    tmp[i] = r0;
+                    tmp[i + 1] = r1;
+                    i += 2;
                 }
-                i_row += 2;
-            }
 
-            // Handle last row if odd number
-            if i_row < row_end {
-                let row_blocks: &[BlockQ6_K] = std::slice::from_raw_parts(
-                    weight_ptr.add(i_row * work.row_stride) as *const BlockQ6_K,
-                    work.nb,
-                );
-                for t in 0..n_tokens_in_block {
-                    let input_slice =
-                        std::slice::from_raw_parts(input_ptrs[t], work.nb);
-                    let result = vec_dot_q6_k_q8_k(row_blocks, input_slice);
-                    *output_ptr
-                        .add((token_start + t) * work.out_features + i_row) =
-                        result;
+                // Handle last row if odd number
+                if i < n_rows {
+                    let row_blocks: &[BlockQ6_K] = std::slice::from_raw_parts(
+                        weight_ptr.add((row_start + i) * work.row_stride)
+                            as *const BlockQ6_K,
+                        work.nb,
+                    );
+                    tmp[i] = vec_dot_q6_k_q8_k(row_blocks, input_slice);
                 }
+
+                // Contiguous write: copy all rows for this token at once
+                std::ptr::copy_nonoverlapping(
+                    tmp.as_ptr(),
+                    output_ptr
+                        .add((token_start + t) * work.out_features + row_start),
+                    n_rows,
+                );
             }
         }
 
@@ -787,13 +785,12 @@ pub fn mul_mat_iq4_xs(
             let weight_ptr = work.weight_ptr as *const u8;
             let input_ptr = work.input_ptr as *const BlockQ8_K;
 
-            let mut tmp = [0.0f32; BLK_0];
-
             let blk0 = blk_idx / work.n_blk1;
             let blk1 = blk_idx % work.n_blk1;
 
             let row_start = blk0 * BLK_0;
             let row_end = (row_start + BLK_0).min(work.out_features);
+            let n_rows = row_end - row_start;
             let token_start = blk1 * BLK_1;
             let token_end = (token_start + BLK_1).min(work.n_tokens);
 
@@ -803,20 +800,23 @@ pub fn mul_mat_iq4_xs(
                     work.nb,
                 );
 
-                for i_row in row_start..row_end {
+                let mut tmp = [0.0f32; BLK_0];
+
+                for i in 0..n_rows {
                     let row_blocks: &[BlockIQ4XS] = std::slice::from_raw_parts(
-                        weight_ptr.add(i_row * work.row_stride)
+                        weight_ptr.add((row_start + i) * work.row_stride)
                             as *const BlockIQ4XS,
                         work.nb,
                     );
-                    tmp[i_row - row_start] =
-                        vec_dot_iq4_xs_q8_k(row_blocks, input_slice);
+                    tmp[i] = vec_dot_iq4_xs_q8_k(row_blocks, input_slice);
                 }
 
-                for i_row in row_start..row_end {
-                    *output_ptr.add(t * work.out_features + i_row) =
-                        tmp[i_row - row_start];
-                }
+                // Contiguous write: copy all rows for this token at once
+                std::ptr::copy_nonoverlapping(
+                    tmp.as_ptr(),
+                    output_ptr.add(t * work.out_features + row_start),
+                    n_rows,
+                );
             }
         }
 

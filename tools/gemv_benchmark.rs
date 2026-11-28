@@ -9,10 +9,10 @@ use std::hint::black_box;
 use std::time::{Duration, Instant};
 
 use infer_train::backend::arm::{
+    gemm::{mul_mat_q4_0, mul_mat_q4_k, mul_mat_q5_k, mul_mat_q6_k},
     gemv::{
         gemv_q4_0_transposed, gemv_q4_k_transposed, gemv_q5_k_transposed,
-        gemv_q6_k_transposed, mul_mat_q4_0, mul_mat_q4_k, mul_mat_q5_k,
-        mul_mat_q6_k,
+        gemv_q6_k_transposed,
     },
     vec_dot::{
         vec_dot_q4_0_q8_0, vec_dot_q4_k_q8_k, vec_dot_q5_k_q8_k,

@@ -1,5 +1,5 @@
 // Benchmark prefill GEMM performance with quantization
-use infer_train::backend::arm::{gemv, linear, quant};
+use infer_train::backend::arm::{gemm, linear, quant};
 use infer_train::types::{BlockQ4_K, BlockQ8_K, QK_K};
 use std::time::Instant;
 
@@ -37,7 +37,7 @@ fn main() {
 
         // Warmup
         for _ in 0..10 {
-            gemv::mul_mat_q4_k(
+            gemm::mul_mat_q4_k(
                 &weights,
                 0,
                 &input_q8k,
@@ -53,7 +53,7 @@ fn main() {
         let iterations = 50;
         let start = Instant::now();
         for _ in 0..iterations {
-            gemv::mul_mat_q4_k(
+            gemm::mul_mat_q4_k(
                 &weights,
                 0,
                 &input_q8k,
