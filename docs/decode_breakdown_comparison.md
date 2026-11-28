@@ -1,82 +1,117 @@
 # Decode Performance Breakdown Comparison
 
-## Our Implementation (Qwen1.5-1.5B-Q5_K)
+## Our Implementation (DeepSeek-R1-Distill-Qwen-1.5B-Q5_K_M)
 
-### Optimal Configuration: 4 threads
+### Current Status (Thread Pool Optimized)
 
-**Decode throughput: 18.6 t/s (53.8 ms/token)**
+**Decode throughput: 44.3 t/s (22.6 ms/token)**
 
 ### Per-Layer Breakdown (average per layer per token)
 
-| Operation | Time (us) | % of layer | Bandwidth |
-|-----------|-----------|------------|-----------|
-| GEMV Q/K/V | 188 | 7.4% | 18.8 GB/s |
-| GEMV O | 133 | 5.3% | 8.9 GB/s |
-| GEMV Gate/Up/Down | 2145 | 84.7% | 9.6 GB/s |
-| **Total GEMV** | **2466** | **97.4%** | **10.3 GB/s** |
-| Other | 66 | 2.6% | - |
-| **Total per layer** | **2532** | **100%** | **10.0 GB/s** |
+| Operation | Time (us) | % of layer | Notes |
+|-----------|-----------|------------|-------|
+| GEMV Q/K/V | 52 | 7.8% | Single sync for mixed Q5_K + Q6_K |
+| GEMV O | 41 | 6.1% | Single GEMV |
+| GEMV Gate | 346 | 51.6% | Gate projection (8960 output) |
+| GEMV Down | 180 | 26.9% | Down projection |
+| **Total GEMV** | **619** | **92.4%** | - |
+| Other | 51 | 7.6% | RMS norm, RoPE, flash attention, SwiGLU |
+| **Total per layer** | **670** | **100%** | - |
 
 ### Memory Bandwidth
 
 - Weight bytes per token: 710.1 MB
-- Time per token: 53.8 ms (4 threads)
-- Achieved bandwidth: **13.2 GB/s**
-- Utilization: **3.3%** of 400 GB/s theoretical
+- Time per token: 22.6 ms
+- Achieved bandwidth: **31.5 GB/s**
+- Utilization: **7.9%** of 400 GB/s theoretical
 
-## Thread Count Comparison
+## Performance Comparison
 
-| Threads | Throughput | Bandwidth | Notes |
-|---------|------------|-----------|-------|
-| 1 | 11.2 t/s | 8.0 GB/s | Baseline |
-| **4** | **18.6 t/s** | **13.2 GB/s** | **Optimal** |
-| 8 | 16.1 t/s | 11.4 GB/s | Over-saturated |
-| 16 | 13.5 t/s | 9.6 GB/s | Thread contention |
+| Implementation | Throughput | Bandwidth | Notes |
+|----------------|------------|-----------|-------|
+| Our (before thread fix) | 18 t/s | 12.8 GB/s | Thread pool used all cores |
+| **Our (after thread fix)** | **44.3 t/s** | **31.5 GB/s** | Performance cores only |
+| **llama.cpp** | **57 t/s** | ~40 GB/s | Reference implementation |
 
-## llama.cpp Target
+## Key Optimization: Thread Pool Configuration
 
-**Expected decode throughput: ~50 t/s for 1.5B model**
+The critical fix was using only performance cores (8 on M4 Max) instead of all cores (10 including efficiency cores).
 
-- Target bandwidth: ~31 GB/s (8% of theoretical)
+```rust
+// Get optimal thread count for inference
+// Defaults to performance cores only
+pub fn optimal_threads() -> usize {
+    if let Ok(n) = std::env::var("INFER_N_THREADS") {
+        if let Ok(n) = n.parse::<usize>() {
+            return n;
+        }
+    }
+    performance_cores() // 8 on M4 Max, not 10
+}
+```
 
-## Comparison
+## Remaining Performance Gap (~23%)
 
-| Metric | Ours (4 threads) | llama.cpp | Ratio |
-|--------|------------------|-----------|-------|
-| Decode throughput | 18.6 t/s | ~50 t/s | 2.7x slower |
-| Time per token | 53.8 ms | ~20 ms | 2.7x slower |
-| GEMV bandwidth | 10.3 GB/s | ~31 GB/s | 3x lower |
-| Memory utilization | 3.3% | ~8% | 2.4x lower |
+The gap between our 44.3 t/s and llama.cpp's 57 t/s could be due to:
+
+1. **GEMV kernel micro-optimizations**: llama.cpp may have subtle optimizations
+2. **Memory access patterns**: Cache behavior differences
+3. **Compiler optimizations**: Rust vs C compiler differences
+4. **Function call overhead**: Our Rust dispatch might have slight overhead
+
+## Synchronization Comparison
+
+| Implementation | Sync per Layer | Q/K/V | Gate/Up/Down |
+|----------------|----------------|-------|--------------|
+| Individual GEMV | 7 | 3 (Q, K, V) | 3 (Gate, Up, Down) |
+| Grouped by type | 4 | 2 (Q/K batch + V) | 2 (Gate/Up batch + Down) |
+| **Function pointer** | **3** | **1** (mixed Q5_K + Q6_K) | 2 (Gate/Up batch + Down) |
+| llama.cpp | 1 | 1 (entire layer) | N/A (graph execution) |
+
+## Key Implementation: Function Pointer Dispatch (like llama.cpp)
+
+```rust
+// GemvOp includes quant_type and pre-computed vec_dot function
+pub struct GemvOp {
+    pub weights: *const u8,
+    pub input: *const u8,
+    pub output: *mut f32,
+    pub out_features: usize,
+    pub row_stride: usize,
+    pub nb: usize,
+    pub quant_type: QuantType,
+    pub vec_dot_fn: VecDotFn,  // Pre-computed function pointer
+}
+
+// Unified batch execution for all quantization types
+pub unsafe fn gemv_batch(ops: &[GemvOp], max_threads: usize) {
+    for op in ops {
+        let vec_dot = op.vec_dot_fn;  // Per-op function dispatch
+        for i in 0..op.out_features {
+            *op.output.add(i) = vec_dot(row_ptr, op.input, op.nb);
+        }
+    }
+}
+```
+
+This matches llama.cpp's `type_traits_cpu[type].vec_dot` pattern, enabling single synchronization for mixed quantization types.
 
 ## Analysis
 
-### GEMV Performance by Size
+### What Worked
 
-From isolated GEMV tests:
+1. **Thread pool optimization**: Using performance cores only improved performance by 2.5x
+2. **Batch GEMV**: Reduced synchronization overhead from 7 to 3 per layer
+3. **Function pointer dispatch**: Enabled mixed quantization types in single batch
 
-| Matrix Size | 1 thread | 4 threads | 16 threads |
-|-------------|----------|-----------|------------|
-| 1536x1536 (attn) | 13.5 GB/s | 33.9 GB/s | 11.3 GB/s |
-| 1536x8960 (ffn) | 14.9 GB/s | 14.0 GB/s | 28.6 GB/s |
-| 4096x4096 (7B attn) | 6.5 GB/s | 39.5 GB/s | 7.0 GB/s |
-| 4096x22016 (7B ffn) | 16.6 GB/s | 44.1 GB/s | 53.6 GB/s |
+### What Didn't Help
 
-### Why 4 Threads is Optimal
-
-1. **M4 Max architecture**: 4 performance cores + 12 efficiency cores
-2. **Memory bandwidth saturation**: 4 threads saturate memory controller
-3. **Thread contention**: More threads = more synchronization overhead
-
-### Remaining Gap to llama.cpp
-
-The 3x gap is due to:
-
-1. **FFN GEMV bottleneck**: 9.6 GB/s vs expected 28+ GB/s
-2. **Sequential GEMV calls**: Each GEMV has thread pool overhead
-3. **No K-extent optimization**: Processing row-by-row without cache reuse
+1. **Prefetch**: Adding prefetch didn't significantly improve performance
+2. **More threads**: Using all 10 cores was slower than using 8 performance cores
+3. **K-extent optimization**: Not suitable for ARM NEON (llama.cpp doesn't use it)
 
 ### Next Steps
 
-1. **Batch multiple GEMVs**: Execute Q/K/V or Gate/Up/Down together
-2. **Implement K-extent**: Follow llama.cpp's narrow path optimization
-3. **Use persistent thread pool**: Reduce per-GEMV synchronization overhead
+1. **Investigate remaining 23% gap**: Profile GEMV kernel in detail
+2. **Consider kernel fusion**: Combine operations like llama.cpp
+3. **Try different compilers**: Compare rustc vs clang optimization

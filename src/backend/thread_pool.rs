@@ -14,6 +14,7 @@ fn num_cpus() -> usize {
 }
 
 /// Get optimal thread count for inference
+/// Defaults to performance cores only (better for memory-bound workloads)
 /// Can be overridden with INFER_N_THREADS environment variable
 pub fn optimal_threads() -> usize {
     if let Ok(n) = std::env::var("INFER_N_THREADS") {
@@ -21,7 +22,99 @@ pub fn optimal_threads() -> usize {
             return n;
         }
     }
+    // Default to performance cores only
+    // On Apple Silicon: efficiency cores can slow down memory-bound workloads
+    performance_cores()
+}
+
+/// Get number of performance cores on macOS
+/// Falls back to all cores on other platforms
+fn performance_cores() -> usize {
+    #[cfg(target_os = "macos")]
+    {
+        // Try to read from sysctl
+        use std::process::Command;
+        if let Ok(output) = Command::new("sysctl")
+            .arg("-n")
+            .arg("hw.perflevel0.physicalcpu")
+            .output()
+        {
+            if let Ok(s) = String::from_utf8(output.stdout) {
+                if let Ok(n) = s.trim().parse::<usize>() {
+                    if n > 0 {
+                        return n;
+                    }
+                }
+            }
+        }
+    }
+    // Fall back to all available cores
     num_cpus()
+}
+
+/// GEMV/GEMM thread allocation strategy (llama.cpp style)
+/// Returns (n_threads, chunk_size, parallelize_rows)
+///
+/// # Arguments
+/// * `nr0` - Output dimension (rows of result matrix)
+/// * `nr1` - Batch dimension (columns of result matrix)
+/// * `max_threads` - Maximum available threads
+///
+/// # Returns
+/// * `n_threads` - Number of threads to use
+/// * `chunk_size` - Size of each work chunk
+/// * `parallelize_rows` - If true, parallelize across output dimension
+///
+/// Based on llama.cpp's ggml_compute_forward_mul_mat strategy:
+/// - nr0 > nr1: parallelize rows (decode: single token, many outputs)
+/// - nr1 > nr0: parallelize batch (prefill: many tokens, few outputs)
+/// - chunk_size adaptive: 64 for small dimension, 16 for large dimension
+/// - For decode (nr1 == 1), limit threads to avoid cache thrashing
+pub fn gemv_thread_strategy(
+    nr0: usize,
+    nr1: usize,
+    max_threads: usize,
+) -> (usize, usize, bool) {
+    if max_threads <= 1 {
+        return (1, 64, true);
+    }
+
+    // Determine parallelization dimension based on which is larger
+    let parallelize_rows = nr0 > nr1;
+
+    // Choose chunk size based on dimension size
+    // llama.cpp: if nr0 == 1 || nr1 == 1, use chunk_size = 64
+    let chunk_size = if nr0 == 1 || nr1 == 1 { 64 } else { 16 };
+
+    // Calculate number of chunks
+    let n_chunks = if parallelize_rows {
+        (nr0 + chunk_size - 1) / chunk_size
+    } else {
+        (nr1 + chunk_size - 1) / chunk_size
+    };
+
+    // For decode (nr1 == 1), limit threads to performance cores
+    // M4 Max: 4 performance cores + 12 efficiency cores
+    // Using all 16 threads causes cache thrashing and is slower
+    let effective_max_threads = if nr1 == 1 {
+        // Decode mode: limit to performance cores (4) or n_chunks, whichever is smaller
+        // This matches llama.cpp's behavior for small models
+        max_threads.min(4).min(n_chunks)
+    } else {
+        // Prefill mode: use all threads
+        max_threads
+    };
+
+    // llama.cpp: if n_chunks < nth * 4, re-chunk by thread
+    // This ensures enough work for work stealing
+    let n_threads = if n_chunks < effective_max_threads * 4 {
+        // Not enough chunks, reduce threads
+        n_chunks.min(effective_max_threads)
+    } else {
+        effective_max_threads
+    };
+
+    (n_threads, chunk_size, parallelize_rows)
 }
 
 /// Shared state for thread pool
@@ -270,8 +363,9 @@ impl Drop for ThreadPool {
 }
 
 /// Global thread pool
+/// Uses optimal_threads() to respect INFER_N_THREADS environment variable
 static GLOBAL_POOL: once_cell::sync::Lazy<ThreadPool> =
-    once_cell::sync::Lazy::new(|| ThreadPool::new(0));
+    once_cell::sync::Lazy::new(|| ThreadPool::new(optimal_threads()));
 
 /// Parallel execution with max_threads support
 pub unsafe fn parallel_stealing_raw(

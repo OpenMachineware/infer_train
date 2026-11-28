@@ -39,8 +39,6 @@ pub fn linear_f32(
             let mut input_q8k: Vec<BlockQ8_K> =
                 vec![unsafe { std::mem::zeroed() }; nb];
             quant::quantize_q8_k(input, &mut input_q8k);
-            // Multi-threading for large GEMVs only
-            let use_threads = if out_features >= 2048 { n_threads } else { 1 };
             unsafe {
                 gemv::gemv_q6_k_transposed(
                     weight_data,
@@ -49,7 +47,7 @@ pub fn linear_f32(
                     output,
                     out_features,
                     in_features,
-                    use_threads,
+                    n_threads,
                 );
             }
         }
@@ -58,10 +56,6 @@ pub fn linear_f32(
             let mut input_q8k: Vec<BlockQ8_K> =
                 vec![unsafe { std::mem::zeroed() }; nb];
             quant::quantize_q8_k(input, &mut input_q8k);
-            // Multi-threading threshold based on benchmark results:
-            // - Small matrices (< 2048 output): single-thread faster due to sync overhead
-            // - Large matrices (>= 2048 output): multi-thread 2-9x faster
-            let use_threads = if out_features >= 2048 { n_threads } else { 1 };
             unsafe {
                 gemv::gemv_q5_k_transposed(
                     weight_data,
@@ -70,7 +64,7 @@ pub fn linear_f32(
                     output,
                     out_features,
                     in_features,
-                    use_threads,
+                    n_threads,
                 );
             }
         }
@@ -79,8 +73,6 @@ pub fn linear_f32(
             let mut input_q8k: Vec<BlockQ8_K> =
                 vec![unsafe { std::mem::zeroed() }; nb];
             quant::quantize_q8_k(input, &mut input_q8k);
-            // Multi-threading for large GEMVs only
-            let use_threads = if out_features >= 2048 { n_threads } else { 1 };
             unsafe {
                 gemv::gemv_q4_k_transposed(
                     weight_data,
@@ -89,7 +81,7 @@ pub fn linear_f32(
                     output,
                     out_features,
                     in_features,
-                    use_threads,
+                    n_threads,
                 );
             }
         }
@@ -98,8 +90,6 @@ pub fn linear_f32(
             let mut input_q80: Vec<BlockQ8_0> =
                 vec![BlockQ8_0 { d: 0, qs: [0; QK8_0] }; nb];
             quant::quantize_q8_0(input, &mut input_q80);
-            // Multi-threading for large GEMVs only
-            let use_threads = if out_features >= 2048 { n_threads } else { 1 };
             unsafe {
                 gemv::gemv_q4_0_transposed(
                     weight_data,
@@ -108,7 +98,7 @@ pub fn linear_f32(
                     output,
                     out_features,
                     in_features,
-                    use_threads,
+                    n_threads,
                 );
             }
         }
@@ -154,8 +144,6 @@ pub fn linear_q8_0(
 
     match weight_type {
         QuantType::Q4_0 => unsafe {
-            // Decode is memory-bandwidth bound, single-thread is often faster
-            let use_threads = if out_features > 512 { n_threads } else { 1 };
             gemv::gemv_q4_0_transposed(
                 weight_data,
                 weight_stride,
@@ -163,7 +151,7 @@ pub fn linear_q8_0(
                 output,
                 out_features,
                 in_features,
-                use_threads,
+                n_threads,
             );
         },
         QuantType::Q8_0 => {
@@ -203,11 +191,6 @@ pub fn linear_q8_k(
 ) -> Result<(), String> {
     let out_features = output.len();
 
-    // Multi-threading threshold based on benchmark results:
-    // - Small matrices (< 2048 output): single-thread faster due to sync overhead
-    // - Large matrices (>= 2048 output): multi-thread 2-9x faster
-    let use_threads = if out_features >= 2048 { n_threads } else { 1 };
-
     match weight_type {
         QuantType::Q6_K => unsafe {
             gemv::gemv_q6_k_transposed(
@@ -217,7 +200,7 @@ pub fn linear_q8_k(
                 output,
                 out_features,
                 in_features,
-                use_threads,
+                n_threads,
             );
         },
         QuantType::Q5_K => unsafe {
@@ -228,7 +211,7 @@ pub fn linear_q8_k(
                 output,
                 out_features,
                 in_features,
-                use_threads,
+                n_threads,
             );
         },
         QuantType::Q4_K => unsafe {
@@ -239,7 +222,7 @@ pub fn linear_q8_k(
                 output,
                 out_features,
                 in_features,
-                use_threads,
+                n_threads,
             );
         },
         QuantType::IQ4_XS => unsafe {
@@ -250,7 +233,7 @@ pub fn linear_q8_k(
                 output,
                 out_features,
                 in_features,
-                use_threads,
+                n_threads,
             );
         },
         _ => {

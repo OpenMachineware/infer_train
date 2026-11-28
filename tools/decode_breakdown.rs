@@ -145,7 +145,9 @@ fn main() {
             let max_idx = logits
                 .iter()
                 .enumerate()
-                .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+                .max_by(|a, b| {
+                    a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Less)
+                })
                 .map(|(i, _)| i)
                 .unwrap();
             last_token = max_idx as u32;
@@ -163,9 +165,9 @@ fn main() {
             let n = config.n_layers as u64 * args.decode_tokens as u64;
             timing.rms_norm_attn_us = avg_us(&stats, "rms_norm_attn") / n;
             timing.quant_input_us = avg_us(&stats, "quantize_attn") / n;
-            timing.gemv_q_us = avg_us(&stats, "gemv_q") / n;
-            timing.gemv_k_us = avg_us(&stats, "gemv_k") / n;
-            timing.gemv_v_us = avg_us(&stats, "gemv_v") / n;
+            timing.gemv_q_us = avg_us(&stats, "gemv_qkv") / n; // Batch QKV
+            timing.gemv_k_us = 0; // Now part of gemv_qkv
+            timing.gemv_v_us = 0; // Now part of gemv_qkv
             timing.qk_norm_us = avg_us(&stats, "qk_norm") / n;
             timing.rope_us = avg_us(&stats, "rope") / n;
             timing.kv_update_us = avg_us(&stats, "kv_update") / n;
@@ -173,8 +175,8 @@ fn main() {
             timing.gemv_o_us = avg_us(&stats, "gemv_o") / n;
             timing.rms_norm_ffn_us = avg_us(&stats, "rms_norm_ffn") / n;
             timing.quant_ffn_us = avg_us(&stats, "quantize_ffn") / n;
-            timing.gemv_gate_us = avg_us(&stats, "gemv_gate") / n;
-            timing.gemv_up_us = avg_us(&stats, "gemv_up") / n;
+            timing.gemv_gate_us = avg_us(&stats, "gemv_gate_up") / n; // Batch Gate/Up
+            timing.gemv_up_us = 0; // Now part of gemv_gate_up
             timing.swiglu_us = avg_us(&stats, "swiglu") / n;
             timing.gemv_down_us = avg_us(&stats, "gemv_down") / n;
 

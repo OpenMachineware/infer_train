@@ -192,6 +192,8 @@ pub struct ForwardExecutor {
     pub debug_states: Vec<LayerDebugState>,
     /// Timing statistics (enabled by enable_timing())
     timing: RefCell<Option<TimingStats>>,
+    /// Graph executor for batch GEMV (reduces sync overhead)
+    gemv_graph: crate::inference::decode_graph::GemvGraph,
 }
 
 impl ForwardExecutor {
@@ -327,6 +329,9 @@ impl ForwardExecutor {
             debug_mode: false,
             debug_states: Vec::new(),
             timing: RefCell::new(None),
+            gemv_graph: crate::inference::decode_graph::GemvGraph::new(
+                n_threads,
+            ),
         }
     }
 
@@ -780,43 +785,23 @@ impl ForwardExecutor {
             QuantFormat::None => normed_len,
         };
 
-        // QKV projections - use GEMV internal parallelization (like llama.cpp)
-        // Each GEMV uses all threads with block-tiling, more efficient than
-        // operator-level parallelism with thread::scope overhead
+        // QKV projections - batch execution with single sync (like llama.cpp graph)
+        // Reduces thread pool sync overhead from 3 to 1
         let q: &mut [f32] = self.arena.alloc_zeroed(n_heads * head_dim);
         let k: &mut [f32] = self.arena.alloc_zeroed(n_kv_heads * head_dim);
         let v: &mut [f32] = self.arena.alloc_zeroed(n_kv_heads * head_dim);
 
-        // Sequential Q/K/V with GEMV internal parallelization
+        // Batch Q/K/V GEMV with single synchronization
         let t2 = std::time::Instant::now();
-        self.linear_quantized_with_threads(
-            quant_format,
-            in_features,
-            &weights.attn_q,
-            q,
-            self.n_threads, // GEMV internal parallelization
-        )?;
-        self.time_op("gemv_q", t2.elapsed().as_micros() as u64);
 
-        let t3 = std::time::Instant::now();
-        self.linear_quantized_with_threads(
+        self.linear_quantized_batch_graph(
             quant_format,
             in_features,
-            &weights.attn_k,
-            k,
-            self.n_threads,
+            &[&weights.attn_q, &weights.attn_k, &weights.attn_v],
+            &mut [q, k, v],
         )?;
-        self.time_op("gemv_k", t3.elapsed().as_micros() as u64);
 
-        let t4 = std::time::Instant::now();
-        self.linear_quantized_with_threads(
-            quant_format,
-            in_features,
-            &weights.attn_v,
-            v,
-            self.n_threads,
-        )?;
-        self.time_op("gemv_v", t4.elapsed().as_micros() as u64);
+        self.time_op("gemv_qkv", t2.elapsed().as_micros() as u64);
 
         // Save Q/K/V for debugging
         let (q_debug, k_debug, v_debug) = if self.debug_mode {
@@ -1013,31 +998,22 @@ impl ForwardExecutor {
             QuantFormat::None => ffn_normed_len,
         };
 
-        // Gate/Up projections - use GEMV internal parallelization (like llama.cpp)
+        // Gate/Up projections - batch execution with single sync
         let gate: &mut [f32] =
             self.arena.alloc_zeroed(config.intermediate_size);
         let up: &mut [f32] = self.arena.alloc_zeroed(config.intermediate_size);
 
-        // Sequential gate/up with GEMV internal parallelization
-        let t_gate = std::time::Instant::now();
-        self.linear_quantized_with_threads(
-            ffn_quant_format,
-            ffn_in_features,
-            &weights.ffn_gate,
-            gate,
-            self.n_threads,
-        )?;
-        self.time_op("gemv_gate", t_gate.elapsed().as_micros() as u64);
+        // Batch Gate/Up GEMV with single synchronization
+        let t_gate_up = std::time::Instant::now();
 
-        let t_up = std::time::Instant::now();
-        self.linear_quantized_with_threads(
+        self.linear_quantized_batch_graph(
             ffn_quant_format,
             ffn_in_features,
-            &weights.ffn_up,
-            up,
-            self.n_threads,
+            &[&weights.ffn_gate, &weights.ffn_up],
+            &mut [gate, up],
         )?;
-        self.time_op("gemv_up", t_up.elapsed().as_micros() as u64);
+
+        self.time_op("gemv_gate_up", t_gate_up.elapsed().as_micros() as u64);
 
         // Save gate and up for debugging (before SiLU)
         let (gate_before_silu, up_debug) = if self.debug_mode {
@@ -1700,6 +1676,120 @@ impl ForwardExecutor {
             output,
             self.n_threads,
         )
+    }
+
+    /// Execute multiple GEMV operations with single synchronization
+    /// Reduces thread pool sync overhead from N to 1
+    fn linear_quantized_batch_graph(
+        &self,
+        quant_format: QuantFormat,
+        in_features: usize,
+        weight_names: &[&str],
+        outputs: &mut [&mut [f32]],
+    ) -> Result<(), String> {
+        if weight_names.len() != outputs.len() {
+            return Err("weight_names and outputs length mismatch".into());
+        }
+
+        let nb = match quant_format {
+            QuantFormat::Q8_K => (in_features + QK_K - 1) / QK_K,
+            QuantFormat::Q8_0 => (in_features + QK8_0 - 1) / QK8_0,
+            QuantFormat::None => return Err("No quantized input".into()),
+        };
+
+        // Collect GEMV operations
+        let mut ops: Vec<crate::backend::arm::gemv::GemvOp> = Vec::new();
+
+        for (i, weight_name) in weight_names.iter().enumerate() {
+            let tensor = self
+                .model
+                .get_tensor_meta(weight_name)
+                .ok_or(format!("Weight '{}' not found", weight_name))?;
+
+            let weight_data = self
+                .model
+                .get_tensor(weight_name)
+                .ok_or(format!("Weight data '{}' not found", weight_name))?;
+
+            let stride = tensor.strides.get(1).copied().unwrap_or(0) as usize;
+            let out_features = outputs[i].len();
+            let quant_type = tensor.quant_type;
+
+            let row_stride = if stride > 0 {
+                stride
+            } else {
+                match quant_format {
+                    QuantFormat::Q8_K => match quant_type {
+                        crate::types::QuantType::Q5_K => {
+                            nb * std::mem::size_of::<crate::types::BlockQ5_K>()
+                        }
+                        crate::types::QuantType::Q4_K => {
+                            nb * std::mem::size_of::<crate::types::BlockQ4_K>()
+                        }
+                        crate::types::QuantType::Q6_K => {
+                            nb * std::mem::size_of::<crate::types::BlockQ6_K>()
+                        }
+                        _ => {
+                            nb * std::mem::size_of::<crate::types::BlockQ5_K>()
+                        }
+                    },
+                    QuantFormat::Q8_0 => {
+                        nb * std::mem::size_of::<crate::types::BlockQ8_0>()
+                    }
+                    QuantFormat::None => {
+                        return Err("No quantized input".into());
+                    }
+                }
+            };
+
+            let input_ptr = match quant_format {
+                QuantFormat::Q8_K => self.quant_buf.q8_k.as_ptr() as *const u8,
+                QuantFormat::Q8_0 => self.quant_buf.q8_0.as_ptr() as *const u8,
+                QuantFormat::None => return Err("No quantized input".into()),
+            };
+
+            // Create GemvOp with quant_type and pre-computed vec_dot function
+            let op = crate::backend::arm::gemv::GemvOp::new(
+                weight_data.as_ptr(),
+                input_ptr,
+                outputs[i].as_mut_ptr(),
+                out_features,
+                row_stride,
+                nb,
+                quant_type,
+            )
+            .ok_or_else(|| {
+                format!("Unsupported quant type: {:?}", quant_type)
+            })?;
+
+            ops.push(op);
+        }
+
+        // Execute all GEMVs with single sync (like llama.cpp)
+        // Supports mixed quantization types through function pointer dispatch
+        unsafe {
+            match quant_format {
+                QuantFormat::Q8_K => {
+                    // Single batch execution for all types
+                    crate::backend::arm::gemv::gemv_batch(&ops, self.n_threads);
+                }
+                QuantFormat::Q8_0 => {
+                    // Fall back to sequential for Q8_0
+                    for (i, _op) in ops.iter().enumerate() {
+                        self.linear_quantized_with_threads(
+                            quant_format,
+                            in_features,
+                            weight_names[i],
+                            outputs[i],
+                            self.n_threads,
+                        )?;
+                    }
+                }
+                QuantFormat::None => return Err("No quantized input".into()),
+            }
+        }
+
+        Ok(())
     }
 
     /// Batch linear with quantized input using tiled GEMV
