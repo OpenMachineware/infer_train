@@ -3,7 +3,7 @@
 
 // Linear layer (GEMV) operations for CPU inference
 
-use crate::backend::arm::{gemv, quant, vec_dot};
+use crate::backend::arm::{gemm, gemv, quant, vec_dot};
 use crate::types::{BlockQ8_0, BlockQ8_K, QK_K, QK4_0, QK8_0, QuantType};
 
 /// Linear layer with F32 input (quantizes internally)
@@ -281,7 +281,7 @@ pub fn linear_q8_k_batch(
 ) -> Result<(), String> {
     match weight_type {
         QuantType::Q5_K => {
-            gemv::mul_mat_q5_k(
+            gemm::mul_mat_q5_k(
                 weight_data,
                 weight_stride,
                 input,
@@ -293,7 +293,7 @@ pub fn linear_q8_k_batch(
             )?;
         }
         QuantType::Q6_K => {
-            gemv::mul_mat_q6_k(
+            gemm::mul_mat_q6_k(
                 weight_data,
                 weight_stride,
                 input,
@@ -305,7 +305,7 @@ pub fn linear_q8_k_batch(
             )?;
         }
         QuantType::Q4_K => {
-            gemv::mul_mat_q4_k(
+            gemm::mul_mat_q4_k(
                 weight_data,
                 weight_stride,
                 input,
@@ -317,7 +317,7 @@ pub fn linear_q8_k_batch(
             )?;
         }
         QuantType::IQ4_XS => {
-            gemv::mul_mat_iq4_xs(
+            gemm::mul_mat_iq4_xs(
                 weight_data,
                 weight_stride,
                 input,
@@ -350,7 +350,7 @@ pub fn linear_q8_0_batch(
     n_tokens: usize,
     n_threads: usize,
 ) -> Result<(), String> {
-    gemv::mul_mat_q4_0(
+    gemm::mul_mat_q4_0(
         weight_data,
         weight_stride,
         input,
@@ -462,7 +462,7 @@ pub fn linear_f32_batch(
 
             match weight_type {
                 QuantType::Q5_K => {
-                    gemv::mul_mat_q5_k(
+                    gemm::mul_mat_q5_k(
                         weight_data,
                         weight_stride,
                         quant_buf_q8_k,
@@ -474,7 +474,7 @@ pub fn linear_f32_batch(
                     )?;
                 }
                 QuantType::Q6_K => {
-                    gemv::mul_mat_q6_k(
+                    gemm::mul_mat_q6_k(
                         weight_data,
                         weight_stride,
                         quant_buf_q8_k,
@@ -486,7 +486,7 @@ pub fn linear_f32_batch(
                     )?;
                 }
                 QuantType::Q4_K => {
-                    gemv::mul_mat_q4_k(
+                    gemm::mul_mat_q4_k(
                         weight_data,
                         weight_stride,
                         quant_buf_q8_k,
@@ -564,7 +564,7 @@ pub fn linear_f32_batch(
                 }
             }
 
-            gemv::mul_mat_q4_0(
+            gemm::mul_mat_q4_0(
                 weight_data,
                 weight_stride,
                 quant_buf_q8_0,

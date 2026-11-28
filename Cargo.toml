@@ -143,10 +143,6 @@ path = "tools/prefill_bench.rs"
 [[bin]]
 name = "infer-train-bench"
 path = "tools/bench.rs"
-[[bin]]
-name = "vecdot_microbench"
-path = "tools/vecdot_microbench.rs"
-
 
 [[bin]]
 name = "gemv_benchmark"
@@ -176,3 +172,19 @@ path = "tools/perf_compare_simple.rs"
 [[bin]]
 name = "parallel_bench"
 path = "tools/parallel_bench.rs"
+
+[[bin]]
+name = "gemv_gemv_bench"
+path = "tools/gemv_gemv_bench.rs"
+
+[[bin]]
+name = "vecdot_bench_simple"
+path = "tools/vecdot_bench_simple.rs"
+
+[[bin]]
+name = "gemv_overhead_bench"
+path = "tools/gemv_overhead_bench.rs"
+
+[[bin]]
+name = "quant_perf_bench"
+path = "tools/quant_perf_bench.rs"
