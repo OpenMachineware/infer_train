@@ -188,3 +188,7 @@ path = "tools/gemv_overhead_bench.rs"
 [[bin]]
 name = "quant_perf_bench"
 path = "tools/quant_perf_bench.rs"
+
+[[bin]]
+name = "vecdot_compare"
+path = "tools/vecdot_compare.rs"
