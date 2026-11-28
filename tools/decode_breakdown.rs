@@ -158,38 +158,25 @@ fn main() {
         timing.total_decode_us = decode_time.as_micros() as u64;
 
         if let Some(stats) = timing_stats {
-            // Per-layer timing (averaged)
-            timing.rms_norm_attn_us =
-                avg_us(&stats, "rms_norm_attn") / config.n_layers as u64;
-            timing.quant_input_us =
-                avg_us(&stats, "quantize_attn") / config.n_layers as u64;
-            timing.gemv_q_us =
-                avg_us(&stats, "gemv_q") / config.n_layers as u64;
-            timing.gemv_k_us =
-                avg_us(&stats, "gemv_k") / config.n_layers as u64;
-            timing.gemv_v_us =
-                avg_us(&stats, "gemv_v") / config.n_layers as u64;
-            timing.qk_norm_us =
-                avg_us(&stats, "qk_norm") / config.n_layers as u64;
-            timing.rope_us = avg_us(&stats, "rope") / config.n_layers as u64;
-            timing.kv_update_us =
-                avg_us(&stats, "kv_update") / config.n_layers as u64;
-            timing.flash_attn_us =
-                avg_us(&stats, "flash_attn") / config.n_layers as u64;
-            timing.gemv_o_us =
-                avg_us(&stats, "gemv_o") / config.n_layers as u64;
-            timing.rms_norm_ffn_us =
-                avg_us(&stats, "rms_norm_ffn") / config.n_layers as u64;
-            timing.quant_ffn_us =
-                avg_us(&stats, "quantize_ffn") / config.n_layers as u64;
-            timing.gemv_gate_us =
-                avg_us(&stats, "gemv_gate") / config.n_layers as u64;
-            timing.gemv_up_us =
-                avg_us(&stats, "gemv_up") / config.n_layers as u64;
-            timing.swiglu_us =
-                avg_us(&stats, "swiglu") / config.n_layers as u64;
-            timing.gemv_down_us =
-                avg_us(&stats, "gemv_down") / config.n_layers as u64;
+            // Per-layer, per-token timing (averaged)
+            // Timing stats accumulate across all decode tokens, so divide by both
+            let n = config.n_layers as u64 * args.decode_tokens as u64;
+            timing.rms_norm_attn_us = avg_us(&stats, "rms_norm_attn") / n;
+            timing.quant_input_us = avg_us(&stats, "quantize_attn") / n;
+            timing.gemv_q_us = avg_us(&stats, "gemv_q") / n;
+            timing.gemv_k_us = avg_us(&stats, "gemv_k") / n;
+            timing.gemv_v_us = avg_us(&stats, "gemv_v") / n;
+            timing.qk_norm_us = avg_us(&stats, "qk_norm") / n;
+            timing.rope_us = avg_us(&stats, "rope") / n;
+            timing.kv_update_us = avg_us(&stats, "kv_update") / n;
+            timing.flash_attn_us = avg_us(&stats, "flash_attn") / n;
+            timing.gemv_o_us = avg_us(&stats, "gemv_o") / n;
+            timing.rms_norm_ffn_us = avg_us(&stats, "rms_norm_ffn") / n;
+            timing.quant_ffn_us = avg_us(&stats, "quantize_ffn") / n;
+            timing.gemv_gate_us = avg_us(&stats, "gemv_gate") / n;
+            timing.gemv_up_us = avg_us(&stats, "gemv_up") / n;
+            timing.swiglu_us = avg_us(&stats, "swiglu") / n;
+            timing.gemv_down_us = avg_us(&stats, "gemv_down") / n;
 
             timing.total_layer_us = timing.rms_norm_attn_us
                 + timing.quant_input_us
@@ -220,7 +207,7 @@ fn main() {
 
     // Average and print results
     let avg = average_timings(&timings);
-    print_breakdown(&avg, &config, args.detail);
+    print_breakdown(&avg, &config, args.detail, args.decode_tokens);
 }
 
 fn avg_us(stats: &infer_train::inference::TimingStats, name: &str) -> u64 {
@@ -266,6 +253,7 @@ fn print_breakdown(
     timing: &DecodeTiming,
     config: &infer_train::inference::ModelConfig,
     detail: bool,
+    decode_tokens: usize,
 ) {
     println!("\n=== Decode Breakdown (per layer average) ===");
     println!("{:<20} {:>10} {:>10}", "Operation", "Time (us)", "% of layer");
@@ -413,7 +401,7 @@ fn print_breakdown(
 
     // Decode throughput
     let decode_ms = timing.total_decode_us as f64 / 1000.0;
-    let tps = 16.0 / (decode_ms / 1000.0);
+    let tps = decode_tokens as f64 / (decode_ms / 1000.0);
     println!("\nDecode throughput: {:.1} t/s", tps);
 
     // Bandwidth estimation
@@ -433,12 +421,14 @@ fn print_breakdown(
     // Assume Q4_K average 0.5 bytes per element
     let weight_bytes = total_bytes * 0.5;
 
-    // Bandwidth = weight_bytes / time
-    let bandwidth_gbs =
-        weight_bytes / (timing.total_decode_us as f64 / 1_000_000.0) / 1e9;
+    // Bandwidth = weight_bytes / time_per_token
+    let time_per_token_us =
+        timing.total_decode_us as f64 / decode_tokens as f64;
+    let bandwidth_gbs = weight_bytes / (time_per_token_us / 1_000_000.0) / 1e9;
 
     println!("\n=== Bandwidth Estimation ===");
     println!("Weight bytes per token: {:.1} MB", weight_bytes / 1e6);
+    println!("Time per token: {:.2} ms", time_per_token_us / 1000.0);
     println!("Achieved bandwidth: {:.1} GB/s", bandwidth_gbs);
     println!(
         "Memory bandwidth utilization: {:.1}% (of 400 GB/s theoretical)",

@@ -59,6 +59,10 @@ path = "tools/op_timing.rs"
 name = "prefill_test"
 path = "tools/prefill_test.rs"
 
+[[bin]]
+name = "gemv_thread_test"
+path = "tools/gemv_thread_test.rs"
+
 [features]
 default = []
 metal = []
