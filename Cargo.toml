@@ -200,3 +200,7 @@ path = "tools/quant_perf_bench.rs"
 [[bin]]
 name = "vecdot_compare"
 path = "tools/vecdot_compare.rs"
+
+[[bin]]
+name = "check_ffn"
+path = "tools/check_ffn.rs"
