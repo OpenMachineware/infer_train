@@ -179,10 +179,10 @@ unsafe fn dot_q5k_q8k_single_block(x: &BlockQ5_K, y: &BlockQ8_K) -> f32 {
             vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(q5bits.1, 4), q5h_3));
 
         // Manual SDOT using inline macro (zero function call overhead)
-        let p0 = vdotq_s32_inline!(mzero, q5l_0, q8bytes.0);
-        let p1 = vdotq_s32_inline!(p0, q5l_1, q8bytes.1);
-        let p2 = vdotq_s32_inline!(p1, q5l_2, q8bytes.2);
-        let p3 = vdotq_s32_inline!(p2, q5l_3, q8bytes.3);
+        let p0 = vdotq_s32(mzero, q5l_0, q8bytes.0);
+        let p1 = vdotq_s32(p0, q5l_1, q8bytes.1);
+        let p2 = vdotq_s32(p1, q5l_2, q8bytes.2);
+        let p3 = vdotq_s32(p2, q5l_3, q8bytes.3);
 
         sumi += vaddvq_s32(p3) * *scales.add(j) as i32;
     }
@@ -297,21 +297,21 @@ unsafe fn dot_q6k_q8k_single_block(x: &BlockQ6_K, y: &BlockQ8_K) -> f32 {
         let q8bytes_hi = vld1q_s8_x4(q8.add(j * 128 + 64));
 
         let scale_idx = j * 8;
-        isum += vaddvq_s32(vdotq_s32_inline!(vzero, q6bytes_0, q8bytes_lo.0))
+        isum += vaddvq_s32(vdotq_s32(vzero, q6bytes_0, q8bytes_lo.0))
             * *scales.add(scale_idx) as i32;
-        isum += vaddvq_s32(vdotq_s32_inline!(vzero, q6bytes_1, q8bytes_lo.1))
+        isum += vaddvq_s32(vdotq_s32(vzero, q6bytes_1, q8bytes_lo.1))
             * *scales.add(scale_idx + 1) as i32;
-        isum += vaddvq_s32(vdotq_s32_inline!(vzero, q6bytes_2, q8bytes_lo.2))
+        isum += vaddvq_s32(vdotq_s32(vzero, q6bytes_2, q8bytes_lo.2))
             * *scales.add(scale_idx + 2) as i32;
-        isum += vaddvq_s32(vdotq_s32_inline!(vzero, q6bytes_3, q8bytes_lo.3))
+        isum += vaddvq_s32(vdotq_s32(vzero, q6bytes_3, q8bytes_lo.3))
             * *scales.add(scale_idx + 3) as i32;
-        isum += vaddvq_s32(vdotq_s32_inline!(vzero, q6bytes_4, q8bytes_hi.0))
+        isum += vaddvq_s32(vdotq_s32(vzero, q6bytes_4, q8bytes_hi.0))
             * *scales.add(scale_idx + 4) as i32;
-        isum += vaddvq_s32(vdotq_s32_inline!(vzero, q6bytes_5, q8bytes_hi.1))
+        isum += vaddvq_s32(vdotq_s32(vzero, q6bytes_5, q8bytes_hi.1))
             * *scales.add(scale_idx + 5) as i32;
-        isum += vaddvq_s32(vdotq_s32_inline!(vzero, q6bytes_6, q8bytes_hi.2))
+        isum += vaddvq_s32(vdotq_s32(vzero, q6bytes_6, q8bytes_hi.2))
             * *scales.add(scale_idx + 6) as i32;
-        isum += vaddvq_s32(vdotq_s32_inline!(vzero, q6bytes_7, q8bytes_hi.3))
+        isum += vaddvq_s32(vdotq_s32(vzero, q6bytes_7, q8bytes_hi.3))
             * *scales.add(scale_idx + 7) as i32;
     }
 

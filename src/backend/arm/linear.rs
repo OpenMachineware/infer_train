@@ -205,10 +205,8 @@ pub fn linear_q8_k(
 
     match weight_type {
         QuantType::Q6_K => unsafe {
-            // Disable multi-threading for single-token GEMV
-            // Thread sync overhead (~50us) exceeds compute time for typical GEMVs
-            // TODO: Implement graph-level thread coordination for true parallelism
-            let use_threads = 1;
+            // Enable multi-threading for GEMV
+            // Using persistent thread pool with work stealing
             gemv::gemv_q6_k_transposed(
                 weight_data,
                 weight_stride,
@@ -216,14 +214,12 @@ pub fn linear_q8_k(
                 output,
                 out_features,
                 in_features,
-                use_threads,
+                n_threads,
             );
         },
         QuantType::Q5_K => unsafe {
-            // Disable multi-threading for single-token GEMV
-            // Thread sync overhead (~50us) exceeds compute time for typical GEMVs
-            // TODO: Implement graph-level thread coordination for true parallelism
-            let use_threads = 1;
+            // Enable multi-threading for GEMV
+            // Using persistent thread pool with work stealing
             gemv::gemv_q5_k_transposed(
                 weight_data,
                 weight_stride,
@@ -231,14 +227,13 @@ pub fn linear_q8_k(
                 output,
                 out_features,
                 in_features,
-                use_threads,
+                n_threads,
             );
         },
         QuantType::Q4_K => unsafe {
             // Disable multi-threading for single-token GEMV
-            // Thread sync overhead (~50us) exceeds compute time for typical GEMVs
-            // TODO: Implement graph-level thread coordination for true parallelism
-            let use_threads = 1;
+            // Enable multi-threading for GEMV
+            // Using persistent thread pool with work stealing
             gemv::gemv_q4_k_transposed(
                 weight_data,
                 weight_stride,
@@ -246,14 +241,12 @@ pub fn linear_q8_k(
                 output,
                 out_features,
                 in_features,
-                use_threads,
+                n_threads,
             );
         },
         QuantType::IQ4_XS => unsafe {
-            // Disable multi-threading for single-token GEMV
-            // Thread sync overhead (~50us) exceeds compute time for typical GEMVs
-            // TODO: Implement graph-level thread coordination for true parallelism
-            let use_threads = 1;
+            // Enable multi-threading for GEMV
+            // Using persistent thread pool with work stealing
             gemv::gemv_iq4_xs_transposed(
                 weight_data,
                 weight_stride,
@@ -261,7 +254,7 @@ pub fn linear_q8_k(
                 output,
                 out_features,
                 in_features,
-                use_threads,
+                n_threads,
             );
         },
         _ => {

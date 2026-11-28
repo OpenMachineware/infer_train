@@ -4,6 +4,7 @@
 // Inference engine
 
 pub mod debug;
+pub mod decode_graph;
 pub mod engine;
 pub mod forward;
 pub mod input;

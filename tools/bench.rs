@@ -61,6 +61,9 @@ fn main() {
     let mut executor =
         ForwardExecutor::new_with_threads(model, args.threads, args.threads);
 
+    // Enable timing for performance analysis
+    executor.enable_timing();
+
     // Warmup
     let prompt_tokens: Vec<u32> = (0..args.n_prompt).map(|_| 1).collect();
     if args.n_prompt > 1 {
@@ -102,6 +105,11 @@ fn main() {
         "| {} | CPU | {} | tg{} | {:.2} |",
         model_name, args.threads, args.n_gen, tg_tps
     );
+
+    // Print timing breakdown
+    if let Some(timing) = executor.timing() {
+        timing.print_summary();
+    }
 }
 
 fn run_benchmark(

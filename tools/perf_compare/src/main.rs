@@ -240,17 +240,36 @@ fn run_llama_cpp(
     let prompt_file = "/tmp/perf_compare_prompt.txt";
     std::fs::write(prompt_file, prompt).expect("Failed to write prompt file");
 
-    let output = Command::new(llama_cli)
+    // Convert to absolute path for consistency
+    let model_path_abs = if std::path::Path::new(model_path).is_absolute() {
+        model_path.to_string()
+    } else {
+        let cwd = std::env::current_dir().expect("Failed to get cwd");
+        cwd.join(model_path).to_string_lossy().to_string()
+    };
+
+    let llama_cli_abs = if std::path::Path::new(llama_cli).is_absolute() {
+        llama_cli.to_string()
+    } else {
+        let cwd = std::env::current_dir().expect("Failed to get cwd");
+        cwd.join(llama_cli).to_string_lossy().to_string()
+    };
+
+    let output = Command::new(&llama_cli_abs)
+        .current_dir(std::env::current_dir().expect("Failed to get cwd"))
         .arg("-m")
-        .arg(model_path)
+        .arg(&model_path_abs)
         .arg("-f")
         .arg(prompt_file)
         .arg("-n")
         .arg(decode_tokens.to_string())
-        .arg("-ngl")
-        .arg("0") // Disable GPU for CPU-only comparison
         .arg("--temp")
         .arg("0")
+        .arg("--threads")
+        .arg("8") // Use 8 threads for fair comparison
+        .arg("--reasoning")
+        .arg("off") // Disable thinking mode for accurate metrics
+        .arg("--single-turn") // Exit after one response
         .output()
         .expect("Failed to run llama-cli");
 
