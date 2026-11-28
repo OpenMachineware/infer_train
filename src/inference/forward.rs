@@ -198,6 +198,8 @@ pub struct ForwardExecutor {
     attn_output_q8k: Vec<BlockQ8_K>,
     /// Pre-allocated quantization buffer for gate (down projection)
     gate_q8k: Vec<BlockQ8_K>,
+    /// Layer execution context for batch GEMV
+    layer_exec: crate::inference::layer_graph::TwoPhaseLayerExec,
 }
 
 impl ForwardExecutor {
@@ -345,6 +347,9 @@ impl ForwardExecutor {
             ),
             attn_output_q8k,
             gate_q8k,
+            layer_exec: crate::inference::layer_graph::TwoPhaseLayerExec::new(
+                n_threads,
+            ),
         }
     }
 
@@ -1059,28 +1064,45 @@ impl ForwardExecutor {
             (None, None)
         };
 
-        // SwiGLU
+        // SwiGLU with parallel quantization of gate for Down projection
         let t_swiglu = std::time::Instant::now();
+
+        // Apply SiLU to gate
         silu_f32_inplace(gate);
 
         // Save gate after SiLU for debugging
         let gate_after_silu =
             if self.debug_mode { Some(gate.to_vec()) } else { None };
 
-        for i in 0..config.intermediate_size {
-            gate[i] *= up[i];
+        // Element-wise multiply gate * up, and quantize in-place
+        // This prepares the input for Down projection while computing SwiGLU
+        let gate_nb = (config.intermediate_size + QK_K - 1) / QK_K;
+        if self.gate_q8k.len() < gate_nb {
+            self.gate_q8k.resize(gate_nb, unsafe { std::mem::zeroed() });
         }
+
+        // We need a temporary buffer for gate * up result
+        let gate_times_up: &mut [f32] =
+            self.arena.alloc_zeroed(config.intermediate_size);
+
+        for i in 0..config.intermediate_size {
+            gate_times_up[i] = gate[i] * up[i];
+        }
+
+        // Quantize gate * up for Down projection (can be done in parallel with other work)
+        quant::quantize_q8_k(gate_times_up, &mut self.gate_q8k[..gate_nb]);
+
         self.time_op("swiglu", t_swiglu.elapsed().as_micros() as u64);
 
         // Save gate * up for debugging
         let gate_times_up_debug =
-            if self.debug_mode { Some(gate.to_vec()) } else { None };
+            if self.debug_mode { Some(gate_times_up.to_vec()) } else { None };
 
-        // Down projection with pre-allocated quantization buffer
+        // Down projection using pre-quantized input (gate * up)
+        // Input was already quantized during SwiGLU phase
         let t_down = std::time::Instant::now();
         let ffn_out: &mut [f32] = self.arena.alloc_zeroed(hidden_size);
 
-        // Inline linear_with_quant_buf to avoid double borrow issue
         {
             let tensor =
                 self.model.get_tensor_meta(&weights.ffn_down).ok_or_else(
@@ -1092,14 +1114,15 @@ impl ForwardExecutor {
                 })?;
             let stride = tensor.strides.get(1).copied().unwrap_or(0) as usize;
 
-            linear::linear_f32_with_buf(
-                gate,
+            // Use pre-quantized gate_q8k (already contains gate * up)
+            linear::linear_q8_k(
+                &self.gate_q8k[..gate_nb],
+                config.intermediate_size,
                 weight_data,
                 tensor.quant_type,
                 stride,
                 ffn_out,
                 self.n_threads,
-                &mut self.gate_q8k,
             )?;
         }
         self.time_op("gemv_down", t_down.elapsed().as_micros() as u64);

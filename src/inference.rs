@@ -8,6 +8,7 @@ pub mod decode_graph;
 pub mod engine;
 pub mod forward;
 pub mod input;
+pub mod layer_graph;
 pub mod simple_model;
 
 pub use debug::LayerDebugState;
