@@ -24,7 +24,7 @@ devstral-fix.jinja
 *.air
 *.bak
 
-llama.cpp-1.0.0/
+llama.cpp-1.1.0/
 vllm-0.33.0rc3/
 Strata-0.2.13/
 

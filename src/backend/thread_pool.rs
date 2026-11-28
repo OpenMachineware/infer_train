@@ -36,9 +36,11 @@ struct PoolState {
     // Condvar for long waits (protected by a dummy mutex for API compatibility)
     wait_mutex: Mutex<()>,
     wait_cvar: Condvar,
-    counter: AtomicI32,
+    counter: AtomicI32, // For work stealing: next chunk to process
     active: AtomicI32,
-    done: AtomicBool, // Changed from Mutex<bool> to AtomicBool for spin-wait
+    done: AtomicBool,
+    // Fixed distribution mode: each thread has its own range
+    use_fixed: AtomicBool, // If true, use fixed distribution instead of work stealing
 }
 
 /// Persistent thread pool (llama.cpp style)
@@ -65,6 +67,7 @@ impl ThreadPool {
             counter: AtomicI32::new(0),
             active: AtomicI32::new(0),
             done: AtomicBool::new(false),
+            use_fixed: AtomicBool::new(false),
         });
 
         if n_threads <= 1 {
@@ -85,29 +88,11 @@ impl ThreadPool {
 
                 loop {
                     // Spin wait for new work or shutdown
+                    // Keep spinning to avoid sleep/wakeup overhead during graph execution
                     while s.generation.load(Ordering::Acquire) == my_gen
                         && !s.shutdown.load(Ordering::Acquire)
                     {
-                        spin_count += 1;
-                        // Short spin for responsiveness, then yield to reduce CPU usage
-                        if spin_count < 100 {
-                            std::hint::spin_loop();
-                        } else if spin_count < 10000 {
-                            // After 100 spins, use condvar wait for better power efficiency
-                            let guard = s.wait_mutex.lock().unwrap();
-                            let (guard, _timeout) = s
-                                .wait_cvar
-                                .wait_timeout(
-                                    guard,
-                                    std::time::Duration::from_micros(10),
-                                )
-                                .unwrap();
-                            drop(guard);
-                        } else {
-                            // Long wait - we're idle, use longer sleep
-                            let guard = s.wait_mutex.lock().unwrap();
-                            s.wait_cvar.wait(guard).unwrap();
-                        }
+                        std::hint::spin_loop();
                     }
 
                     spin_count = 0; // Reset when waking up
@@ -132,18 +117,6 @@ impl ThreadPool {
                         continue;
                     }
 
-                    // Update generation with acquire barrier to see all parameters
-                    my_gen = s.generation.load(Ordering::Acquire);
-
-                    // Check if this thread should participate
-                    let max_active =
-                        s.max_active.load(Ordering::Acquire) as usize;
-                    if tid >= max_active {
-                        // This thread opts out - just continue to next iteration
-                        // The generation will change when next work arrives
-                        continue;
-                    }
-
                     let n_chunks = s.n_chunks.load(Ordering::Acquire);
                     let work_fn: unsafe fn(usize, usize, *const u8) = unsafe {
                         std::mem::transmute(s.work_fn.load(Ordering::Acquire))
@@ -151,14 +124,27 @@ impl ThreadPool {
                     let work_data =
                         s.work_data.load(Ordering::Acquire) as *const u8;
 
-                    // Work stealing
-                    loop {
-                        let chunk =
-                            s.counter.fetch_add(1, Ordering::Relaxed) as usize;
-                        if chunk >= n_chunks {
-                            break;
+                    // Check if using fixed distribution or work stealing
+                    if s.use_fixed.load(Ordering::Acquire) {
+                        // Fixed distribution: each thread processes a fixed range
+                        let chunk_size =
+                            (n_chunks + max_active - 1) / max_active;
+                        let start = tid * chunk_size;
+                        let end = (start + chunk_size).min(n_chunks);
+                        for chunk in start..end {
+                            unsafe { work_fn(chunk, tid, work_data) };
                         }
-                        unsafe { work_fn(chunk, tid, work_data) };
+                    } else {
+                        // Work stealing
+                        loop {
+                            let chunk =
+                                s.counter.fetch_add(1, Ordering::Relaxed)
+                                    as usize;
+                            if chunk >= n_chunks {
+                                break;
+                            }
+                            unsafe { work_fn(chunk, tid, work_data) };
+                        }
                     }
 
                     // Decrement active and signal done if last thread
@@ -174,6 +160,7 @@ impl ThreadPool {
     }
 
     /// Execute work in parallel with specified max threads
+    /// Uses fixed distribution when n_chunks < max_threads * 4 (llama.cpp strategy)
     pub unsafe fn execute_with_max(
         &self,
         n_chunks: usize,
@@ -195,6 +182,10 @@ impl ThreadPool {
         let cur_gen = self.state.generation.load(Ordering::Relaxed);
         let new_gen = cur_gen.wrapping_add(1);
 
+        // llama.cpp: use fixed distribution when n_chunks < nth * 4
+        // This avoids atomic overhead when there are too few chunks
+        let use_fixed = n_chunks < max_threads * 4;
+
         // Store work parameters BEFORE updating generation (release semantics)
         // This ensures workers see the parameters when they see the new generation
         self.state.counter.store(0, Ordering::Relaxed);
@@ -206,6 +197,7 @@ impl ThreadPool {
         self.state.active.store(max_threads as i32, Ordering::Relaxed);
         // Use atomic flag instead of mutex for completion signal
         self.state.done.store(false, Ordering::Relaxed);
+        self.state.use_fixed.store(use_fixed, Ordering::Relaxed);
 
         // Now update generation to signal workers (release ensures params are visible)
         self.state.generation.store(new_gen, Ordering::Release);
@@ -215,13 +207,25 @@ impl ThreadPool {
 
         // Main thread works too (tid = 0) if max_threads >= 1
         if max_threads >= 1 {
-            loop {
-                let chunk =
-                    self.state.counter.fetch_add(1, Ordering::Relaxed) as usize;
-                if chunk >= n_chunks {
-                    break;
+            if use_fixed {
+                // Fixed distribution for main thread
+                let chunk_size = (n_chunks + max_threads - 1) / max_threads;
+                let start = 0;
+                let end = chunk_size.min(n_chunks);
+                for chunk in start..end {
+                    unsafe { work_fn(chunk, 0, work_data) };
                 }
-                unsafe { work_fn(chunk, 0, work_data) };
+            } else {
+                // Work stealing for main thread
+                loop {
+                    let chunk =
+                        self.state.counter.fetch_add(1, Ordering::Relaxed)
+                            as usize;
+                    if chunk >= n_chunks {
+                        break;
+                    }
+                    unsafe { work_fn(chunk, 0, work_data) };
+                }
             }
         }
 
@@ -342,4 +346,98 @@ impl SpinBarrier {
             }
         }
     }
+}
+
+/// Graph operation for parallel execution
+/// Uses usize for pointers to be Send + Sync
+#[repr(C)]
+pub struct GraphOp {
+    pub n_chunks: usize,
+    pub work_fn: unsafe fn(usize, usize, usize),
+    pub work_data: usize, // Stored as usize for Send + Sync
+}
+
+impl GraphOp {
+    pub fn new(
+        n_chunks: usize,
+        work_fn: unsafe fn(usize, usize, *const u8),
+        work_data: *const u8,
+    ) -> Self {
+        Self {
+            n_chunks,
+            work_fn: unsafe { std::mem::transmute(work_fn) },
+            work_data: work_data as usize,
+        }
+    }
+}
+
+/// Graph executor: runs a sequence of operations with barrier synchronization
+/// All threads execute each operation in parallel, then synchronize before moving to next
+/// This eliminates per-operation thread pool synchronization overhead
+pub struct GraphExecutor {
+    n_threads: usize,
+    barrier: SpinBarrier,
+}
+
+impl GraphExecutor {
+    pub fn new(n_threads: usize) -> Self {
+        let n_threads =
+            if n_threads == 0 { num_cpus() } else { n_threads.min(num_cpus()) };
+        Self { n_threads, barrier: SpinBarrier::new(n_threads) }
+    }
+
+    /// Execute a sequence of operations with barrier synchronization
+    /// Each operation is executed in parallel by all threads
+    /// Operations must be independent (no data dependencies within an operation)
+    #[inline]
+    pub unsafe fn execute(&self, ops: &[GraphOp]) {
+        if self.n_threads <= 1 {
+            // Single-threaded: just execute sequentially
+            for op in ops {
+                for chunk in 0..op.n_chunks {
+                    (op.work_fn)(chunk, 0, op.work_data);
+                }
+            }
+            return;
+        }
+
+        // Multi-threaded: use scoped threads with barrier
+        // Each thread executes the same operation sequence, synchronized by barrier
+        // This matches llama.cpp's graph execution pattern
+        execute_graph_with_barrier(ops, self.n_threads, &self.barrier);
+    }
+
+    pub fn num_threads(&self) -> usize {
+        self.n_threads
+    }
+}
+
+/// Execute graph operations with barrier synchronization (internal function)
+/// Called by GraphExecutor, uses global thread pool
+pub unsafe fn execute_graph_with_barrier(
+    ops: &[GraphOp],
+    n_threads: usize,
+    barrier: &SpinBarrier,
+) {
+    // For now, use scoped threads for simplicity
+    // TODO: integrate with persistent thread pool for even lower overhead
+    std::thread::scope(|s| {
+        for tid in 0..n_threads {
+            s.spawn(move || {
+                for op in ops {
+                    // Work stealing: each thread claims chunks via atomic counter
+                    let counter = std::sync::atomic::AtomicUsize::new(0);
+                    loop {
+                        let chunk = counter.fetch_add(1, Ordering::Relaxed);
+                        if chunk >= op.n_chunks {
+                            break;
+                        }
+                        (op.work_fn)(chunk, tid, op.work_data);
+                    }
+                    // Wait for all threads to finish this operation
+                    barrier.wait();
+                }
+            });
+        }
+    });
 }

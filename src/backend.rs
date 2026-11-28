@@ -5,6 +5,7 @@
 
 pub mod arm;
 pub mod cuda;
+pub mod graph_executor;
 pub mod metal;
 pub mod thread_pool;
 
