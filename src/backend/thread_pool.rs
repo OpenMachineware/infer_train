@@ -15,13 +15,23 @@ fn num_cpus() -> usize {
 
 /// Get optimal thread count for inference
 /// Can be overridden with INFER_N_THREADS environment variable
+///
+/// For Apple Silicon, using all available threads can degrade performance
+/// due to memory bandwidth contention. Testing shows 6-7 threads is optimal
+/// for M-series chips with 8+ P-cores.
+///
+/// Strategy:
+/// - If user sets INFER_N_THREADS, use that
+/// - Otherwise, limit to 6 threads (empirically optimal for GEMV decode)
 pub fn optimal_threads() -> usize {
     if let Ok(n) = std::env::var("INFER_N_THREADS") {
         if let Ok(n) = n.parse::<usize>() {
             return n;
         }
     }
-    num_cpus()
+    // Default to 6 threads (optimal for GEMV decode on Apple Silicon)
+    // Using all cores causes memory bandwidth contention
+    6.min(num_cpus())
 }
 
 /// GEMV/GEMM thread allocation strategy (llama.cpp style)
