@@ -1348,6 +1348,254 @@ pub unsafe fn vec_dot_q4_k_q8_k_2rows_1input(
     (sum0, sum1)
 }
 
+/// Q6_K × Q8_K two-row dot product with single input
+/// Computes two output rows from one input (for decode n_tokens=1).
+/// Returns (sum0, sum1) for the two rows.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,dotprod")]
+#[allow(unsafe_op_in_unsafe_fn)]
+pub unsafe fn vec_dot_q6_k_q8_k_2rows_1input(
+    x0: &[BlockQ6_K],
+    x1: &[BlockQ6_K],
+    y: &[BlockQ8_K],
+) -> (f32, f32) {
+    let nb = x0.len();
+    debug_assert_eq!(nb, x1.len());
+    debug_assert_eq!(nb, y.len());
+
+    let m4b = vdupq_n_u8(0x0F);
+    let m2b = vdupq_n_u8(0x03);
+    let vzero = vdupq_n_s32(0);
+
+    let mut sum0 = 0.0f32;
+    let mut sum1 = 0.0f32;
+
+    for i in 0..nb {
+        let x0_i = x0.get_unchecked(i);
+        let x1_i = x1.get_unchecked(i);
+        let y_i = y.get_unchecked(i);
+
+        let d0 = y_i.d * fp16_to_fp32(x0_i.d);
+        let d1 = y_i.d * fp16_to_fp32(x1_i.d);
+
+        let mut isum0 = 0i32;
+        let mut isum1 = 0i32;
+
+        // Process 2 iterations of 128 elements each
+        for j in 0..2 {
+            // Row 0: load ql, qh
+            let qh0_bits = vld1q_u8_x2(x0_i.qh.as_ptr().add(j * 32));
+            let ql0_bits = vld1q_u8_x4(x0_i.ql.as_ptr().add(j * 64));
+
+            // Row 1: load ql, qh
+            let qh1_bits = vld1q_u8_x2(x1_i.qh.as_ptr().add(j * 32));
+            let ql1_bits = vld1q_u8_x4(x1_i.ql.as_ptr().add(j * 64));
+
+            // Load input q8
+            let q8bytes = vld1q_s8_x4(y_i.qs.as_ptr().add(j * 128));
+
+            // Extract high 2 bits for row 0
+            let q6h0_0 = vshlq_n_u8(vandq_u8(m2b, qh0_bits.0), 4);
+            let q6h0_1 = vshlq_n_u8(vandq_u8(m2b, qh0_bits.1), 4);
+            let q6h0_2 =
+                vshlq_n_u8(vandq_u8(m2b, vshrq_n_u8(qh0_bits.0, 2)), 4);
+            let q6h0_3 =
+                vshlq_n_u8(vandq_u8(m2b, vshrq_n_u8(qh0_bits.1, 2)), 4);
+            let q6h0_4 =
+                vshlq_n_u8(vandq_u8(m2b, vshrq_n_u8(qh0_bits.0, 4)), 4);
+            let q6h0_5 =
+                vshlq_n_u8(vandq_u8(m2b, vshrq_n_u8(qh0_bits.1, 4)), 4);
+            let q6h0_6 =
+                vshlq_n_u8(vandq_u8(m2b, vshrq_n_u8(qh0_bits.0, 6)), 4);
+            let q6h0_7 =
+                vshlq_n_u8(vandq_u8(m2b, vshrq_n_u8(qh0_bits.1, 6)), 4);
+
+            // Extract high 2 bits for row 1
+            let q6h1_0 = vshlq_n_u8(vandq_u8(m2b, qh1_bits.0), 4);
+            let q6h1_1 = vshlq_n_u8(vandq_u8(m2b, qh1_bits.1), 4);
+            let q6h1_2 =
+                vshlq_n_u8(vandq_u8(m2b, vshrq_n_u8(qh1_bits.0, 2)), 4);
+            let q6h1_3 =
+                vshlq_n_u8(vandq_u8(m2b, vshrq_n_u8(qh1_bits.1, 2)), 4);
+            let q6h1_4 =
+                vshlq_n_u8(vandq_u8(m2b, vshrq_n_u8(qh1_bits.0, 4)), 4);
+            let q6h1_5 =
+                vshlq_n_u8(vandq_u8(m2b, vshrq_n_u8(qh1_bits.1, 4)), 4);
+            let q6h1_6 =
+                vshlq_n_u8(vandq_u8(m2b, vshrq_n_u8(qh1_bits.0, 6)), 4);
+            let q6h1_7 =
+                vshlq_n_u8(vandq_u8(m2b, vshrq_n_u8(qh1_bits.1, 6)), 4);
+
+            // Combine WITHOUT subtracting 32 (delayed optimization)
+            let q6bytes0_0 = vreinterpretq_s8_u8(vorrq_u8(
+                vandq_u8(ql0_bits.0, m4b),
+                q6h0_0,
+            ));
+            let q6bytes0_1 = vreinterpretq_s8_u8(vorrq_u8(
+                vandq_u8(ql0_bits.1, m4b),
+                q6h0_1,
+            ));
+            let q6bytes0_2 = vreinterpretq_s8_u8(vorrq_u8(
+                vandq_u8(ql0_bits.2, m4b),
+                q6h0_2,
+            ));
+            let q6bytes0_3 = vreinterpretq_s8_u8(vorrq_u8(
+                vandq_u8(ql0_bits.3, m4b),
+                q6h0_3,
+            ));
+            let q6bytes0_4 = vreinterpretq_s8_u8(vorrq_u8(
+                vshrq_n_u8(ql0_bits.0, 4),
+                q6h0_4,
+            ));
+            let q6bytes0_5 = vreinterpretq_s8_u8(vorrq_u8(
+                vshrq_n_u8(ql0_bits.1, 4),
+                q6h0_5,
+            ));
+            let q6bytes0_6 = vreinterpretq_s8_u8(vorrq_u8(
+                vshrq_n_u8(ql0_bits.2, 4),
+                q6h0_6,
+            ));
+            let q6bytes0_7 = vreinterpretq_s8_u8(vorrq_u8(
+                vshrq_n_u8(ql0_bits.3, 4),
+                q6h0_7,
+            ));
+
+            let q6bytes1_0 = vreinterpretq_s8_u8(vorrq_u8(
+                vandq_u8(ql1_bits.0, m4b),
+                q6h1_0,
+            ));
+            let q6bytes1_1 = vreinterpretq_s8_u8(vorrq_u8(
+                vandq_u8(ql1_bits.1, m4b),
+                q6h1_1,
+            ));
+            let q6bytes1_2 = vreinterpretq_s8_u8(vorrq_u8(
+                vandq_u8(ql1_bits.2, m4b),
+                q6h1_2,
+            ));
+            let q6bytes1_3 = vreinterpretq_s8_u8(vorrq_u8(
+                vandq_u8(ql1_bits.3, m4b),
+                q6h1_3,
+            ));
+            let q6bytes1_4 = vreinterpretq_s8_u8(vorrq_u8(
+                vshrq_n_u8(ql1_bits.0, 4),
+                q6h1_4,
+            ));
+            let q6bytes1_5 = vreinterpretq_s8_u8(vorrq_u8(
+                vshrq_n_u8(ql1_bits.1, 4),
+                q6h1_5,
+            ));
+            let q6bytes1_6 = vreinterpretq_s8_u8(vorrq_u8(
+                vshrq_n_u8(ql1_bits.2, 4),
+                q6h1_6,
+            ));
+            let q6bytes1_7 = vreinterpretq_s8_u8(vorrq_u8(
+                vshrq_n_u8(ql1_bits.3, 4),
+                q6h1_7,
+            ));
+
+            // Dot products with scales for row 0
+            let scale_idx = j * 8;
+            isum0 +=
+                vaddvq_s32(vdotq_s32_inline!(vzero, q6bytes0_0, q8bytes.0))
+                    * *x0_i.scales.as_ptr().add(scale_idx) as i32;
+            isum0 +=
+                vaddvq_s32(vdotq_s32_inline!(vzero, q6bytes0_1, q8bytes.1))
+                    * *x0_i.scales.as_ptr().add(scale_idx + 1) as i32;
+            isum0 +=
+                vaddvq_s32(vdotq_s32_inline!(vzero, q6bytes0_2, q8bytes.2))
+                    * *x0_i.scales.as_ptr().add(scale_idx + 2) as i32;
+            isum0 +=
+                vaddvq_s32(vdotq_s32_inline!(vzero, q6bytes0_3, q8bytes.3))
+                    * *x0_i.scales.as_ptr().add(scale_idx + 3) as i32;
+            isum0 +=
+                vaddvq_s32(vdotq_s32_inline!(vzero, q6bytes0_4, q8bytes.0))
+                    * *x0_i.scales.as_ptr().add(scale_idx + 4) as i32;
+            isum0 +=
+                vaddvq_s32(vdotq_s32_inline!(vzero, q6bytes0_5, q8bytes.1))
+                    * *x0_i.scales.as_ptr().add(scale_idx + 5) as i32;
+            isum0 +=
+                vaddvq_s32(vdotq_s32_inline!(vzero, q6bytes0_6, q8bytes.2))
+                    * *x0_i.scales.as_ptr().add(scale_idx + 6) as i32;
+            isum0 +=
+                vaddvq_s32(vdotq_s32_inline!(vzero, q6bytes0_7, q8bytes.3))
+                    * *x0_i.scales.as_ptr().add(scale_idx + 7) as i32;
+
+            // Dot products with scales for row 1
+            isum1 +=
+                vaddvq_s32(vdotq_s32_inline!(vzero, q6bytes1_0, q8bytes.0))
+                    * *x1_i.scales.as_ptr().add(scale_idx) as i32;
+            isum1 +=
+                vaddvq_s32(vdotq_s32_inline!(vzero, q6bytes1_1, q8bytes.1))
+                    * *x1_i.scales.as_ptr().add(scale_idx + 1) as i32;
+            isum1 +=
+                vaddvq_s32(vdotq_s32_inline!(vzero, q6bytes1_2, q8bytes.2))
+                    * *x1_i.scales.as_ptr().add(scale_idx + 2) as i32;
+            isum1 +=
+                vaddvq_s32(vdotq_s32_inline!(vzero, q6bytes1_3, q8bytes.3))
+                    * *x1_i.scales.as_ptr().add(scale_idx + 3) as i32;
+            isum1 +=
+                vaddvq_s32(vdotq_s32_inline!(vzero, q6bytes1_4, q8bytes.0))
+                    * *x1_i.scales.as_ptr().add(scale_idx + 4) as i32;
+            isum1 +=
+                vaddvq_s32(vdotq_s32_inline!(vzero, q6bytes1_5, q8bytes.1))
+                    * *x1_i.scales.as_ptr().add(scale_idx + 5) as i32;
+            isum1 +=
+                vaddvq_s32(vdotq_s32_inline!(vzero, q6bytes1_6, q8bytes.2))
+                    * *x1_i.scales.as_ptr().add(scale_idx + 6) as i32;
+            isum1 +=
+                vaddvq_s32(vdotq_s32_inline!(vzero, q6bytes1_7, q8bytes.3))
+                    * *x1_i.scales.as_ptr().add(scale_idx + 7) as i32;
+        }
+
+        // Compute bias correction for row 0
+        let q8sums_0 = vld1q_s16(y_i.bsums.as_ptr());
+        let q8sums_1 = vld1q_s16(y_i.bsums.as_ptr().add(8));
+        let scales0_vec = vld1q_s8(x0_i.scales.as_ptr());
+        let scales1_vec = vld1q_s8(x1_i.scales.as_ptr());
+
+        let scales0_i16_0 = vmovl_s8(vget_low_s8(scales0_vec));
+        let scales0_i16_1 = vmovl_s8(vget_high_s8(scales0_vec));
+        let scales1_i16_0 = vmovl_s8(vget_low_s8(scales1_vec));
+        let scales1_i16_1 = vmovl_s8(vget_high_s8(scales1_vec));
+
+        // Compute bsums[k] * scales[k] for row 0
+        let prod0_0 =
+            vmull_s16(vget_low_s16(q8sums_0), vget_low_s16(scales0_i16_0));
+        let prod0_1 =
+            vmull_s16(vget_high_s16(q8sums_0), vget_high_s16(scales0_i16_0));
+        let prod0_2 =
+            vmull_s16(vget_low_s16(q8sums_1), vget_low_s16(scales0_i16_1));
+        let prod0_3 =
+            vmull_s16(vget_high_s16(q8sums_1), vget_high_s16(scales0_i16_1));
+
+        let isum_mins0 = vaddvq_s32(vaddq_s32(
+            vaddq_s32(prod0_0, prod0_1),
+            vaddq_s32(prod0_2, prod0_3),
+        ));
+
+        // Compute bsums[k] * scales[k] for row 1
+        let prod1_0 =
+            vmull_s16(vget_low_s16(q8sums_0), vget_low_s16(scales1_i16_0));
+        let prod1_1 =
+            vmull_s16(vget_high_s16(q8sums_0), vget_high_s16(scales1_i16_0));
+        let prod1_2 =
+            vmull_s16(vget_low_s16(q8sums_1), vget_low_s16(scales1_i16_1));
+        let prod1_3 =
+            vmull_s16(vget_high_s16(q8sums_1), vget_high_s16(scales1_i16_1));
+
+        let isum_mins1 = vaddvq_s32(vaddq_s32(
+            vaddq_s32(prod1_0, prod1_1),
+            vaddq_s32(prod1_2, prod1_3),
+        ));
+
+        // Apply bias correction: isum - 32 * isum_mins
+        sum0 += d0 * (isum0 - 32 * isum_mins0) as f32;
+        sum1 += d1 * (isum1 - 32 * isum_mins1) as f32;
+    }
+
+    (sum0, sum1)
+}
+
 #[cfg(target_arch = "aarch64")]
 pub fn vec_dot_iq4_xs_q8_k(x: &[BlockIQ4XS], y: &[BlockQ8_K]) -> f32 {
     unsafe { vec_dot_iq4_xs_q8_k_neon(x, y) }

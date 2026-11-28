@@ -11,7 +11,9 @@ use crate::types::{
 
 use super::vec_dot::{
     vec_dot_iq4_xs_q8_k, vec_dot_q4_0_q8_0, vec_dot_q4_k_q8_k,
-    vec_dot_q5_k_q8_k, vec_dot_q6_k_q8_k,
+    vec_dot_q4_k_q8_k_2rows_1input, vec_dot_q4_k_q8_k_raw, vec_dot_q5_k_q8_k,
+    vec_dot_q5_k_q8_k_raw, vec_dot_q6_k_q8_k, vec_dot_q6_k_q8_k_2rows_1input,
+    vec_dot_q6_k_q8_k_raw,
 };
 use crate::backend::thread_pool::parallel_stealing_raw;
 
@@ -68,7 +70,48 @@ struct GemvWorkData {
     output_ptr: *mut f32,
     out_features: usize,
     nb: usize,
+    n_threads: usize, // Number of threads for row-based distribution
     vec_dot_fn: unsafe fn(*const u8, usize, *const BlockQ8_K, usize, *mut f32),
+}
+
+/// Work function for row-based parallelism (llama.cpp style)
+/// Each thread processes a range of rows
+/// The n_chunks is set to n_threads, so chunk_idx == tid
+unsafe fn gemv_work_fn_rows(chunk_idx: usize, _tid: usize, data: *const u8) {
+    let work = &*(data as *const GemvWorkData);
+
+    // Calculate rows per thread
+    let rows_per_thread =
+        (work.out_features + work.n_threads - 1) / work.n_threads;
+    let row_start = chunk_idx * rows_per_thread;
+    let row_end = (row_start + rows_per_thread).min(work.out_features);
+
+    if row_start >= work.out_features {
+        return;
+    }
+
+    let input_slice =
+        std::slice::from_raw_parts(work.input_ptr, work.input_len);
+
+    // Process rows in blocks for cache efficiency
+    for block_start in (row_start..row_end).step_by(BLOCK_ROWS) {
+        let block_end = (block_start + BLOCK_ROWS).min(row_end);
+        let mut tmp = [0.0f32; BLOCK_ROWS];
+
+        for i in block_start..block_end {
+            (work.vec_dot_fn)(
+                work.weight_ptr.add(i * work.row_stride),
+                work.nb,
+                input_slice.as_ptr(),
+                input_slice.len(),
+                &mut tmp[i - block_start],
+            );
+        }
+
+        for i in block_start..block_end {
+            *work.output_ptr.add(i) = tmp[i - block_start];
+        }
+    }
 }
 
 /// Generic work function for GEMV block processing
@@ -107,10 +150,8 @@ unsafe fn vec_dot_q4_k_wrapper(
     _input_len: usize,
     out: *mut f32,
 ) {
-    let row_blocks =
-        std::slice::from_raw_parts(row_ptr as *const BlockQ4_K, nb);
-    let input = std::slice::from_raw_parts(input_ptr, nb);
-    *out = vec_dot_q4_k_q8_k(row_blocks, input);
+    // Use raw pointer interface to avoid slice creation overhead
+    *out = vec_dot_q4_k_q8_k_raw(row_ptr, input_ptr as *const u8, nb);
 }
 
 unsafe fn vec_dot_q5_k_wrapper(
@@ -120,10 +161,8 @@ unsafe fn vec_dot_q5_k_wrapper(
     _input_len: usize,
     out: *mut f32,
 ) {
-    let row_blocks =
-        std::slice::from_raw_parts(row_ptr as *const BlockQ5_K, nb);
-    let input = std::slice::from_raw_parts(input_ptr, nb);
-    *out = vec_dot_q5_k_q8_k(row_blocks, input);
+    // Use raw pointer interface to avoid slice creation overhead
+    *out = vec_dot_q5_k_q8_k_raw(row_ptr, input_ptr as *const u8, nb);
 }
 
 unsafe fn vec_dot_q6_k_wrapper(
@@ -133,10 +172,8 @@ unsafe fn vec_dot_q6_k_wrapper(
     _input_len: usize,
     out: *mut f32,
 ) {
-    let row_blocks =
-        std::slice::from_raw_parts(row_ptr as *const BlockQ6_K, nb);
-    let input = std::slice::from_raw_parts(input_ptr, nb);
-    *out = vec_dot_q6_k_q8_k(row_blocks, input);
+    // Use raw pointer interface to avoid slice creation overhead
+    *out = vec_dot_q6_k_q8_k_raw(row_ptr, input_ptr as *const u8, nb);
 }
 
 unsafe fn vec_dot_iq4_xs_wrapper(
@@ -173,16 +210,90 @@ pub unsafe fn gemv_q4_k_transposed(
         nb * std::mem::size_of::<BlockQ4_K>()
     };
 
-    gemv_with_pool(
-        weight_data,
-        row_stride,
-        input,
-        output,
-        out_features,
-        nb,
-        n_threads,
-        vec_dot_q4_k_wrapper,
-    );
+    // Only use parallelism for large GEMVs (>= 2048 output features)
+    let use_parallel = n_threads > 1 && out_features >= 2048;
+
+    if !use_parallel {
+        // Optimized sequential processing with prefetch
+        let weight_ptr = weight_data.as_ptr();
+        let input_ptr = input.as_ptr() as *const u8;
+
+        for block_start in (0..out_features).step_by(BLOCK_ROWS) {
+            let block_end = (block_start + BLOCK_ROWS).min(out_features);
+            let mut tmp = [0.0f32; BLOCK_ROWS];
+
+            for i in block_start..block_end {
+                let row_ptr = weight_ptr.add(i * row_stride);
+
+                // Prefetch next row to L1 cache
+                if i + 8 < out_features {
+                    #[cfg(target_arch = "aarch64")]
+                    std::arch::asm!(
+                        "prfm pldl1keep, [{0}]",
+                        in(reg) weight_ptr.add((i + 8) * row_stride),
+                        options(nomem, preserves_flags)
+                    );
+                }
+
+                tmp[i - block_start] =
+                    vec_dot_q4_k_q8_k_raw(row_ptr, input_ptr, nb);
+            }
+
+            for i in block_start..block_end {
+                output[i] = tmp[i - block_start];
+            }
+        }
+        return;
+    }
+
+    // Parallel processing for large GEMVs
+    let rows_per_thread = (out_features + n_threads - 1) / n_threads;
+    let weight_ptr = weight_data.as_ptr() as usize;
+    let input_ptr = input.as_ptr() as usize;
+    let output_ptr = output.as_mut_ptr() as usize;
+
+    std::thread::scope(|s| {
+        for tid in 0..n_threads {
+            let row_start = tid * rows_per_thread;
+            let row_end = (row_start + rows_per_thread).min(out_features);
+
+            if row_start >= out_features {
+                continue;
+            }
+
+            s.spawn(move || {
+                let input_raw = input_ptr as *const u8;
+                let weight_base = weight_ptr as *const u8;
+                let out_base = output_ptr as *mut f32;
+
+                for block_start in (row_start..row_end).step_by(BLOCK_ROWS) {
+                    let block_end = (block_start + BLOCK_ROWS).min(row_end);
+                    let mut tmp = [0.0f32; BLOCK_ROWS];
+
+                    for i in block_start..block_end {
+                        let row_ptr = weight_base.add(i * row_stride);
+
+                        // Prefetch next row to L1 cache
+                        if i + 8 < out_features {
+                            #[cfg(target_arch = "aarch64")]
+                            std::arch::asm!(
+                                "prfm pldl1keep, [{0}]",
+                                in(reg) weight_base.add((i + 8) * row_stride),
+                                options(nomem, preserves_flags)
+                            );
+                        }
+
+                        tmp[i - block_start] =
+                            vec_dot_q4_k_q8_k_raw(row_ptr, input_raw, nb);
+                    }
+
+                    for i in block_start..block_end {
+                        *out_base.add(i) = tmp[i - block_start];
+                    }
+                }
+            });
+        }
+    });
 }
 
 /// GEMV for Q5_K with block-tiling using persistent thread pool
@@ -202,16 +313,94 @@ pub unsafe fn gemv_q5_k_transposed(
         nb * std::mem::size_of::<BlockQ5_K>()
     };
 
-    gemv_with_pool(
-        weight_data,
-        row_stride,
-        input,
-        output,
-        out_features,
-        nb,
-        n_threads,
-        vec_dot_q5_k_wrapper,
-    );
+    // Only use parallelism for large GEMVs (>= 2048 output features)
+    // Small GEMVs are memory-bound and thread creation overhead dominates
+    let use_parallel = n_threads > 1 && out_features >= 2048;
+
+    if !use_parallel {
+        // Optimized sequential processing with prefetch
+        // Use raw pointer interface directly, no function call overhead
+        let weight_ptr = weight_data.as_ptr();
+        let input_ptr = input.as_ptr() as *const u8;
+
+        // Process rows in blocks for cache efficiency
+        for block_start in (0..out_features).step_by(BLOCK_ROWS) {
+            let block_end = (block_start + BLOCK_ROWS).min(out_features);
+            let mut tmp = [0.0f32; BLOCK_ROWS];
+
+            for i in block_start..block_end {
+                let row_ptr = weight_ptr.add(i * row_stride);
+
+                // Prefetch next row to L1 cache (8 rows ahead)
+                if i + 8 < out_features {
+                    #[cfg(target_arch = "aarch64")]
+                    std::arch::asm!(
+                        "prfm pldl1keep, [{0}]",
+                        in(reg) weight_ptr.add((i + 8) * row_stride),
+                        options(nomem, preserves_flags)
+                    );
+                }
+
+                tmp[i - block_start] =
+                    vec_dot_q5_k_q8_k_raw(row_ptr, input_ptr, nb);
+            }
+
+            // Batch write output to reduce store pressure
+            for i in block_start..block_end {
+                output[i] = tmp[i - block_start];
+            }
+        }
+        return;
+    }
+
+    // Parallel processing for large GEMVs
+    let rows_per_thread = (out_features + n_threads - 1) / n_threads;
+    let weight_ptr = weight_data.as_ptr() as usize;
+    let input_ptr = input.as_ptr() as usize;
+    let output_ptr = output.as_mut_ptr() as usize;
+
+    std::thread::scope(|s| {
+        for tid in 0..n_threads {
+            let row_start = tid * rows_per_thread;
+            let row_end = (row_start + rows_per_thread).min(out_features);
+
+            if row_start >= out_features {
+                continue;
+            }
+
+            s.spawn(move || {
+                let input_raw = input_ptr as *const u8;
+                let weight_base = weight_ptr as *const u8;
+                let out_base = output_ptr as *mut f32;
+
+                for block_start in (row_start..row_end).step_by(BLOCK_ROWS) {
+                    let block_end = (block_start + BLOCK_ROWS).min(row_end);
+                    let mut tmp = [0.0f32; BLOCK_ROWS];
+
+                    for i in block_start..block_end {
+                        let row_ptr = weight_base.add(i * row_stride);
+
+                        // Prefetch next row to L1 cache
+                        if i + 8 < out_features {
+                            #[cfg(target_arch = "aarch64")]
+                            std::arch::asm!(
+                                "prfm pldl1keep, [{0}]",
+                                in(reg) weight_base.add((i + 8) * row_stride),
+                                options(nomem, preserves_flags)
+                            );
+                        }
+
+                        tmp[i - block_start] =
+                            vec_dot_q5_k_q8_k_raw(row_ptr, input_raw, nb);
+                    }
+
+                    for i in block_start..block_end {
+                        *out_base.add(i) = tmp[i - block_start];
+                    }
+                }
+            });
+        }
+    });
 }
 
 /// GEMV for Q6_K with block-tiling using persistent thread pool
@@ -231,16 +420,90 @@ pub unsafe fn gemv_q6_k_transposed(
         nb * std::mem::size_of::<BlockQ6_K>()
     };
 
-    gemv_with_pool(
-        weight_data,
-        row_stride,
-        input,
-        output,
-        out_features,
-        nb,
-        n_threads,
-        vec_dot_q6_k_wrapper,
-    );
+    // Only use parallelism for large GEMVs (>= 2048 output features)
+    let use_parallel = n_threads > 1 && out_features >= 2048;
+
+    if !use_parallel {
+        // Optimized sequential processing with prefetch
+        let weight_ptr = weight_data.as_ptr();
+        let input_ptr = input.as_ptr() as *const u8;
+
+        for block_start in (0..out_features).step_by(BLOCK_ROWS) {
+            let block_end = (block_start + BLOCK_ROWS).min(out_features);
+            let mut tmp = [0.0f32; BLOCK_ROWS];
+
+            for i in block_start..block_end {
+                let row_ptr = weight_ptr.add(i * row_stride);
+
+                // Prefetch next row to L1 cache
+                if i + 8 < out_features {
+                    #[cfg(target_arch = "aarch64")]
+                    std::arch::asm!(
+                        "prfm pldl1keep, [{0}]",
+                        in(reg) weight_ptr.add((i + 8) * row_stride),
+                        options(nomem, preserves_flags)
+                    );
+                }
+
+                tmp[i - block_start] =
+                    vec_dot_q6_k_q8_k_raw(row_ptr, input_ptr, nb);
+            }
+
+            for i in block_start..block_end {
+                output[i] = tmp[i - block_start];
+            }
+        }
+        return;
+    }
+
+    // Parallel processing for large GEMVs
+    let rows_per_thread = (out_features + n_threads - 1) / n_threads;
+    let weight_ptr = weight_data.as_ptr() as usize;
+    let input_ptr = input.as_ptr() as usize;
+    let output_ptr = output.as_mut_ptr() as usize;
+
+    std::thread::scope(|s| {
+        for tid in 0..n_threads {
+            let row_start = tid * rows_per_thread;
+            let row_end = (row_start + rows_per_thread).min(out_features);
+
+            if row_start >= out_features {
+                continue;
+            }
+
+            s.spawn(move || {
+                let input_raw = input_ptr as *const u8;
+                let weight_base = weight_ptr as *const u8;
+                let out_base = output_ptr as *mut f32;
+
+                for block_start in (row_start..row_end).step_by(BLOCK_ROWS) {
+                    let block_end = (block_start + BLOCK_ROWS).min(row_end);
+                    let mut tmp = [0.0f32; BLOCK_ROWS];
+
+                    for i in block_start..block_end {
+                        let row_ptr = weight_base.add(i * row_stride);
+
+                        // Prefetch next row to L1 cache
+                        if i + 8 < out_features {
+                            #[cfg(target_arch = "aarch64")]
+                            std::arch::asm!(
+                                "prfm pldl1keep, [{0}]",
+                                in(reg) weight_base.add((i + 8) * row_stride),
+                                options(nomem, preserves_flags)
+                            );
+                        }
+
+                        tmp[i - block_start] =
+                            vec_dot_q6_k_q8_k_raw(row_ptr, input_raw, nb);
+                    }
+
+                    for i in block_start..block_end {
+                        *out_base.add(i) = tmp[i - block_start];
+                    }
+                }
+            });
+        }
+    });
 }
 
 /// GEMV for IQ4_XS with block-tiling using persistent thread pool
@@ -272,7 +535,7 @@ pub unsafe fn gemv_iq4_xs_transposed(
     );
 }
 
-/// Generic GEMV using persistent thread pool
+/// Generic GEMV - only parallelize for large outputs
 #[inline(always)]
 unsafe fn gemv_with_pool(
     weight_data: &[u8],
@@ -284,26 +547,11 @@ unsafe fn gemv_with_pool(
     n_threads: usize,
     vec_dot_fn: unsafe fn(*const u8, usize, *const BlockQ8_K, usize, *mut f32),
 ) {
-    if n_threads > 1 && out_features >= BLOCK_ROWS * 2 {
-        let work = GemvWorkData {
-            weight_ptr: weight_data.as_ptr(),
-            row_stride,
-            input_ptr: input.as_ptr(),
-            input_len: input.len(),
-            output_ptr: output.as_mut_ptr(),
-            out_features,
-            nb,
-            vec_dot_fn,
-        };
+    // Only use parallelism for large GEMVs (>= 2048 output features)
+    // Small GEMVs are memory-bound and thread creation overhead dominates
+    let use_parallel = n_threads > 1 && out_features >= 2048;
 
-        let n_blocks = (out_features + BLOCK_ROWS - 1) / BLOCK_ROWS;
-        parallel_stealing_raw(
-            n_blocks,
-            n_threads,
-            gemv_work_fn,
-            &work as *const _ as *const u8,
-        );
-    } else {
+    if !use_parallel {
         // Sequential processing
         for block_start in (0..out_features).step_by(BLOCK_ROWS) {
             let block_end = (block_start + BLOCK_ROWS).min(out_features);
@@ -324,7 +572,54 @@ unsafe fn gemv_with_pool(
                 output[i] = tmp[i - block_start];
             }
         }
+        return;
     }
+
+    // Parallel processing for large GEMVs
+    let rows_per_thread = (out_features + n_threads - 1) / n_threads;
+    let weight_ptr = weight_data.as_ptr() as usize;
+    let input_ptr = input.as_ptr() as usize;
+    let input_len = input.len();
+    let output_ptr = output.as_mut_ptr() as usize;
+
+    std::thread::scope(|s| {
+        for tid in 0..n_threads {
+            let row_start = tid * rows_per_thread;
+            let row_end = (row_start + rows_per_thread).min(out_features);
+
+            if row_start >= out_features {
+                continue;
+            }
+
+            s.spawn(move || {
+                let input_slice = std::slice::from_raw_parts(
+                    input_ptr as *const BlockQ8_K,
+                    input_len,
+                );
+                let weight_base = weight_ptr as *const u8;
+                let out_base = output_ptr as *mut f32;
+
+                for block_start in (row_start..row_end).step_by(BLOCK_ROWS) {
+                    let block_end = (block_start + BLOCK_ROWS).min(row_end);
+                    let mut tmp = [0.0f32; BLOCK_ROWS];
+
+                    for i in block_start..block_end {
+                        (vec_dot_fn)(
+                            weight_base.add(i * row_stride),
+                            nb,
+                            input_slice.as_ptr(),
+                            input_slice.len(),
+                            &mut tmp[i - block_start],
+                        );
+                    }
+
+                    for i in block_start..block_end {
+                        *out_base.add(i) = tmp[i - block_start];
+                    }
+                }
+            });
+        }
+    });
 }
 
 /// GEMV for Q4_0
@@ -474,8 +769,6 @@ pub fn mul_mat_q4_k(
             let weight_ptr = work.weight_ptr as *const u8;
             let input_ptr = work.input_ptr as *const BlockQ8_K;
 
-            let mut tmp = [0.0f32; BLK_0];
-
             let blk0 = blk_idx / work.n_blk1;
             let blk1 = blk_idx % work.n_blk1;
 
@@ -483,26 +776,60 @@ pub fn mul_mat_q4_k(
             let row_end = (row_start + BLK_0).min(work.out_features);
             let token_start = blk1 * BLK_1;
             let token_end = (token_start + BLK_1).min(work.n_tokens);
+            let n_tokens_in_block = token_end - token_start;
 
-            for t in token_start..token_end {
-                let input_slice = std::slice::from_raw_parts(
-                    input_ptr.add(t * work.nb),
+            // Precompute input pointers for all tokens in this block
+            let mut input_ptrs: [*const BlockQ8_K; BLK_1] =
+                [std::ptr::null(); BLK_1];
+            for t in 0..n_tokens_in_block {
+                input_ptrs[t] = input_ptr.add((token_start + t) * work.nb);
+            }
+
+            // Process two rows at a time using MMLA for better memory bandwidth
+            // Fallback to single-row for the last row if odd number
+            let mut i_row = row_start;
+            while i_row + 1 < row_end {
+                let row0_blocks: &[BlockQ4_K] = std::slice::from_raw_parts(
+                    weight_ptr.add(i_row * work.row_stride) as *const BlockQ4_K,
+                    work.nb,
+                );
+                let row1_blocks: &[BlockQ4_K] = std::slice::from_raw_parts(
+                    weight_ptr.add((i_row + 1) * work.row_stride)
+                        as *const BlockQ4_K,
                     work.nb,
                 );
 
-                for i_row in row_start..row_end {
-                    let row_blocks: &[BlockQ4_K] = std::slice::from_raw_parts(
-                        weight_ptr.add(i_row * work.row_stride)
-                            as *const BlockQ4_K,
-                        work.nb,
+                for t in 0..n_tokens_in_block {
+                    let input_slice =
+                        std::slice::from_raw_parts(input_ptrs[t], work.nb);
+                    let (r0, r1) = vec_dot_q4_k_q8_k_2rows_1input(
+                        row0_blocks,
+                        row1_blocks,
+                        input_slice,
                     );
-                    tmp[i_row - row_start] =
-                        vec_dot_q4_k_q8_k(row_blocks, input_slice);
+                    *output_ptr
+                        .add((token_start + t) * work.out_features + i_row) =
+                        r0;
+                    *output_ptr.add(
+                        (token_start + t) * work.out_features + i_row + 1,
+                    ) = r1;
                 }
+                i_row += 2;
+            }
 
-                for i_row in row_start..row_end {
-                    *output_ptr.add(t * work.out_features + i_row) =
-                        tmp[i_row - row_start];
+            // Handle last row if odd number
+            if i_row < row_end {
+                let row_blocks: &[BlockQ4_K] = std::slice::from_raw_parts(
+                    weight_ptr.add(i_row * work.row_stride) as *const BlockQ4_K,
+                    work.nb,
+                );
+                for t in 0..n_tokens_in_block {
+                    let input_slice =
+                        std::slice::from_raw_parts(input_ptrs[t], work.nb);
+                    let result = vec_dot_q4_k_q8_k(row_blocks, input_slice);
+                    *output_ptr
+                        .add((token_start + t) * work.out_features + i_row) =
+                        result;
                 }
             }
         }
@@ -634,8 +961,6 @@ pub fn mul_mat_q5_k(
             let weight_ptr = work.weight_ptr as *const u8;
             let input_ptr = work.input_ptr as *const BlockQ8_K;
 
-            let mut tmp = [0.0f32; BLK_0];
-
             let blk0 = blk_idx / work.n_blk1;
             let blk1 = blk_idx % work.n_blk1;
 
@@ -643,26 +968,32 @@ pub fn mul_mat_q5_k(
             let row_end = (row_start + BLK_0).min(work.out_features);
             let token_start = blk1 * BLK_1;
             let token_end = (token_start + BLK_1).min(work.n_tokens);
+            let n_rows = row_end - row_start;
+            let n_tokens_in_block = token_end - token_start;
 
-            for t in token_start..token_end {
-                let input_slice = std::slice::from_raw_parts(
-                    input_ptr.add(t * work.nb),
+            // Precompute input pointers for all tokens in this block
+            let mut input_ptrs: [*const BlockQ8_K; BLK_1] =
+                [std::ptr::null(); BLK_1];
+            for t in 0..n_tokens_in_block {
+                input_ptrs[t] = input_ptr.add((token_start + t) * work.nb);
+            }
+
+            // Process row by row - weight reuse optimization!
+            // Each weight row is loaded once and used for all tokens
+            for i_row in row_start..row_end {
+                let row_blocks: &[BlockQ5_K] = std::slice::from_raw_parts(
+                    weight_ptr.add(i_row * work.row_stride) as *const BlockQ5_K,
                     work.nb,
                 );
 
-                for i_row in row_start..row_end {
-                    let row_blocks: &[BlockQ5_K] = std::slice::from_raw_parts(
-                        weight_ptr.add(i_row * work.row_stride)
-                            as *const BlockQ5_K,
-                        work.nb,
-                    );
-                    tmp[i_row - row_start] =
-                        vec_dot_q5_k_q8_k(row_blocks, input_slice);
-                }
-
-                for i_row in row_start..row_end {
-                    *output_ptr.add(t * work.out_features + i_row) =
-                        tmp[i_row - row_start];
+                // Compute dot products for all tokens using this weight row
+                for t in 0..n_tokens_in_block {
+                    let input_slice =
+                        std::slice::from_raw_parts(input_ptrs[t], work.nb);
+                    let result = vec_dot_q5_k_q8_k(row_blocks, input_slice);
+                    *output_ptr
+                        .add((token_start + t) * work.out_features + i_row) =
+                        result;
                 }
             }
         }
@@ -794,8 +1125,6 @@ pub fn mul_mat_q6_k(
             let weight_ptr = work.weight_ptr as *const u8;
             let input_ptr = work.input_ptr as *const BlockQ8_K;
 
-            let mut tmp = [0.0f32; BLK_0];
-
             let blk0 = blk_idx / work.n_blk1;
             let blk1 = blk_idx % work.n_blk1;
 
@@ -803,26 +1132,60 @@ pub fn mul_mat_q6_k(
             let row_end = (row_start + BLK_0).min(work.out_features);
             let token_start = blk1 * BLK_1;
             let token_end = (token_start + BLK_1).min(work.n_tokens);
+            let n_tokens_in_block = token_end - token_start;
 
-            for t in token_start..token_end {
-                let input_slice = std::slice::from_raw_parts(
-                    input_ptr.add(t * work.nb),
+            // Precompute input pointers for all tokens in this block
+            let mut input_ptrs: [*const BlockQ8_K; BLK_1] =
+                [std::ptr::null(); BLK_1];
+            for t in 0..n_tokens_in_block {
+                input_ptrs[t] = input_ptr.add((token_start + t) * work.nb);
+            }
+
+            // Process two rows at a time using MMLA for better memory bandwidth
+            // Fallback to single-row for the last row if odd number
+            let mut i_row = row_start;
+            while i_row + 1 < row_end {
+                let row0_blocks: &[BlockQ6_K] = std::slice::from_raw_parts(
+                    weight_ptr.add(i_row * work.row_stride) as *const BlockQ6_K,
+                    work.nb,
+                );
+                let row1_blocks: &[BlockQ6_K] = std::slice::from_raw_parts(
+                    weight_ptr.add((i_row + 1) * work.row_stride)
+                        as *const BlockQ6_K,
                     work.nb,
                 );
 
-                for i_row in row_start..row_end {
-                    let row_blocks: &[BlockQ6_K] = std::slice::from_raw_parts(
-                        weight_ptr.add(i_row * work.row_stride)
-                            as *const BlockQ6_K,
-                        work.nb,
+                for t in 0..n_tokens_in_block {
+                    let input_slice =
+                        std::slice::from_raw_parts(input_ptrs[t], work.nb);
+                    let (r0, r1) = vec_dot_q6_k_q8_k_2rows_1input(
+                        row0_blocks,
+                        row1_blocks,
+                        input_slice,
                     );
-                    tmp[i_row - row_start] =
-                        vec_dot_q6_k_q8_k(row_blocks, input_slice);
+                    *output_ptr
+                        .add((token_start + t) * work.out_features + i_row) =
+                        r0;
+                    *output_ptr.add(
+                        (token_start + t) * work.out_features + i_row + 1,
+                    ) = r1;
                 }
+                i_row += 2;
+            }
 
-                for i_row in row_start..row_end {
-                    *output_ptr.add(t * work.out_features + i_row) =
-                        tmp[i_row - row_start];
+            // Handle last row if odd number
+            if i_row < row_end {
+                let row_blocks: &[BlockQ6_K] = std::slice::from_raw_parts(
+                    weight_ptr.add(i_row * work.row_stride) as *const BlockQ6_K,
+                    work.nb,
+                );
+                for t in 0..n_tokens_in_block {
+                    let input_slice =
+                        std::slice::from_raw_parts(input_ptrs[t], work.nb);
+                    let result = vec_dot_q6_k_q8_k(row_blocks, input_slice);
+                    *output_ptr
+                        .add((token_start + t) * work.out_features + i_row) =
+                        result;
                 }
             }
         }
