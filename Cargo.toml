@@ -63,6 +63,10 @@ path = "tools/prefill_test.rs"
 name = "gemv_thread_test"
 path = "tools/gemv_thread_test.rs"
 
+[[bin]]
+name = "gemv_test"
+path = "tools/gemv_test.rs"
+
 [features]
 default = []
 metal = []

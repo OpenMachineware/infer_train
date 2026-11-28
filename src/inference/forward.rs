@@ -194,6 +194,10 @@ pub struct ForwardExecutor {
     timing: RefCell<Option<TimingStats>>,
     /// Graph executor for batch GEMV (reduces sync overhead)
     gemv_graph: crate::inference::decode_graph::GemvGraph,
+    /// Pre-allocated quantization buffer for attention output (output projection)
+    attn_output_q8k: Vec<BlockQ8_K>,
+    /// Pre-allocated quantization buffer for gate (down projection)
+    gate_q8k: Vec<BlockQ8_K>,
 }
 
 impl ForwardExecutor {
@@ -296,6 +300,13 @@ impl ForwardExecutor {
         let batch_normed_ffn = vec![0.0f32; max_batch * config.hidden_size];
         let batch_ffn_out = vec![0.0f32; max_batch * config.hidden_size];
 
+        // Pre-allocate quantization buffers for output/down projections
+        // attn_output has size hidden_size, gate has size intermediate_size
+        let hidden_nb = (config.hidden_size + QK_K - 1) / QK_K;
+        let intermediate_nb = (config.intermediate_size + QK_K - 1) / QK_K;
+        let attn_output_q8k = vec![unsafe { std::mem::zeroed() }; hidden_nb];
+        let gate_q8k = vec![unsafe { std::mem::zeroed() }; intermediate_nb];
+
         Self {
             model,
             kv_cache_k,
@@ -332,6 +343,8 @@ impl ForwardExecutor {
             gemv_graph: crate::inference::decode_graph::GemvGraph::new(
                 n_threads,
             ),
+            attn_output_q8k,
+            gate_q8k,
         }
     }
 
@@ -959,10 +972,34 @@ impl ForwardExecutor {
         let attn_output_debug =
             if self.debug_mode { Some(attn_output.to_vec()) } else { None };
 
-        // Output projection
+        // Output projection with pre-allocated quantization buffer
         let t_o = std::time::Instant::now();
         let attn_out: &mut [f32] = self.arena.alloc_zeroed(hidden_size);
-        self.linear(attn_output, &weights.attn_output, attn_out)?;
+
+        // Inline linear_with_quant_buf to avoid double borrow issue
+        {
+            let tensor =
+                self.model.get_tensor_meta(&weights.attn_output).ok_or_else(
+                    || format!("Weight '{}' not found", &weights.attn_output),
+                )?;
+            let weight_data = self
+                .model
+                .get_tensor(&weights.attn_output)
+                .ok_or_else(|| {
+                    format!("Weight data '{}' not found", &weights.attn_output)
+                })?;
+            let stride = tensor.strides.get(1).copied().unwrap_or(0) as usize;
+
+            linear::linear_f32_with_buf(
+                attn_output,
+                weight_data,
+                tensor.quant_type,
+                stride,
+                attn_out,
+                self.n_threads,
+                &mut self.attn_output_q8k,
+            )?;
+        }
         self.time_op("gemv_o", t_o.elapsed().as_micros() as u64);
 
         // Save attn_out for debugging
@@ -1039,10 +1076,32 @@ impl ForwardExecutor {
         let gate_times_up_debug =
             if self.debug_mode { Some(gate.to_vec()) } else { None };
 
-        // Down projection
+        // Down projection with pre-allocated quantization buffer
         let t_down = std::time::Instant::now();
         let ffn_out: &mut [f32] = self.arena.alloc_zeroed(hidden_size);
-        self.linear(gate, &weights.ffn_down, ffn_out)?;
+
+        // Inline linear_with_quant_buf to avoid double borrow issue
+        {
+            let tensor =
+                self.model.get_tensor_meta(&weights.ffn_down).ok_or_else(
+                    || format!("Weight '{}' not found", &weights.ffn_down),
+                )?;
+            let weight_data =
+                self.model.get_tensor(&weights.ffn_down).ok_or_else(|| {
+                    format!("Weight data '{}' not found", &weights.ffn_down)
+                })?;
+            let stride = tensor.strides.get(1).copied().unwrap_or(0) as usize;
+
+            linear::linear_f32_with_buf(
+                gate,
+                weight_data,
+                tensor.quant_type,
+                stride,
+                ffn_out,
+                self.n_threads,
+                &mut self.gate_q8k,
+            )?;
+        }
         self.time_op("gemv_down", t_down.elapsed().as_micros() as u64);
 
         // Save FFN output for debugging

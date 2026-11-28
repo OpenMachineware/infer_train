@@ -4,6 +4,9 @@ use infer_train::types::{BlockQ5_K, BlockQ8_K, QK_K};
 use std::time::Instant;
 
 fn main() {
+    // Warmup the global thread pool first
+    warmup_pool();
+
     // Test different matrix sizes
     for &(hidden, out_feat, name) in &[
         (1536, 1536, "1.5B attention"), // 1.5B Q/K/V/O
@@ -12,6 +15,35 @@ fn main() {
         (4096, 22016, "7B ffn"),        // 7B FFN gate/up/down
     ] {
         test_gemv(hidden, out_feat, name);
+    }
+}
+
+/// Warmup the thread pool to avoid cold-start overhead
+fn warmup_pool() {
+    let hidden = 256;
+    let out_feat = 256;
+    let nb = hidden / QK_K;
+    let weight_stride = nb * std::mem::size_of::<BlockQ5_K>();
+    let weight_size = out_feat * weight_stride;
+    let weight_data = vec![0u8; weight_size];
+    let input = vec![BlockQ8_K { d: 1.0, bsums: [0; 16], qs: [0; QK_K] }; nb];
+    let mut output = vec![0.0f32; out_feat];
+
+    // Warm up with all thread counts we'll test
+    for n_threads in [1, 4, 8, 16] {
+        for _ in 0..3 {
+            unsafe {
+                gemv::gemv_q5_k_transposed(
+                    &weight_data,
+                    weight_stride,
+                    &input,
+                    &mut output,
+                    out_feat,
+                    hidden,
+                    n_threads,
+                );
+            }
+        }
     }
 }
 

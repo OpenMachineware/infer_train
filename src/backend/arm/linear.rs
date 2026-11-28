@@ -6,6 +6,109 @@
 use crate::backend::arm::{gemm, gemv, quant, vec_dot};
 use crate::types::{BlockQ8_0, BlockQ8_K, QK_K, QK4_0, QK8_0, QuantType};
 
+/// Linear layer with F32 input using pre-allocated quantization buffer
+/// Avoids memory allocation in hot path
+pub fn linear_f32_with_buf(
+    input: &[f32],
+    weight_data: &[u8],
+    weight_type: QuantType,
+    weight_stride: usize,
+    output: &mut [f32],
+    n_threads: usize,
+    quant_buf_q8k: &mut Vec<BlockQ8_K>,
+) -> Result<(), String> {
+    let in_features = input.len();
+    let out_features = output.len();
+
+    match weight_type {
+        QuantType::F16 => {
+            let stride_f16 = weight_stride / 2;
+            for i in 0..out_features {
+                let col_offset = i * stride_f16;
+                let mut sum = 0.0f32;
+                for j in 0..in_features {
+                    let f16_val = half::f16::from_le_bytes([
+                        weight_data[(col_offset + j) * 2],
+                        weight_data[(col_offset + j) * 2 + 1],
+                    ]);
+                    sum += f16_val.to_f32() * input[j];
+                }
+                output[i] = sum;
+            }
+        }
+        QuantType::Q6_K => {
+            let nb = (in_features + QK_K - 1) / QK_K;
+            // Resize buffer if needed
+            if quant_buf_q8k.len() < nb {
+                quant_buf_q8k.resize(nb, unsafe { std::mem::zeroed() });
+            }
+            quant::quantize_q8_k(input, &mut quant_buf_q8k[..nb]);
+            unsafe {
+                gemv::gemv_q6_k_transposed(
+                    weight_data,
+                    weight_stride,
+                    &quant_buf_q8k[..nb],
+                    output,
+                    out_features,
+                    in_features,
+                    n_threads,
+                );
+            }
+        }
+        QuantType::Q5_K => {
+            let nb = (in_features + QK_K - 1) / QK_K;
+            if quant_buf_q8k.len() < nb {
+                quant_buf_q8k.resize(nb, unsafe { std::mem::zeroed() });
+            }
+            quant::quantize_q8_k(input, &mut quant_buf_q8k[..nb]);
+            unsafe {
+                gemv::gemv_q5_k_transposed(
+                    weight_data,
+                    weight_stride,
+                    &quant_buf_q8k[..nb],
+                    output,
+                    out_features,
+                    in_features,
+                    n_threads,
+                );
+            }
+        }
+        QuantType::Q4_K => {
+            let nb = (in_features + QK_K - 1) / QK_K;
+            if quant_buf_q8k.len() < nb {
+                quant_buf_q8k.resize(nb, unsafe { std::mem::zeroed() });
+            }
+            quant::quantize_q8_k(input, &mut quant_buf_q8k[..nb]);
+            unsafe {
+                gemv::gemv_q4_k_transposed(
+                    weight_data,
+                    weight_stride,
+                    &quant_buf_q8k[..nb],
+                    output,
+                    out_features,
+                    in_features,
+                    n_threads,
+                );
+            }
+        }
+        QuantType::Q4_0 | QuantType::Q8_0 => {
+            // Q4_0/Q8_0 rarely used, fall back to allocating version
+            return linear_f32(
+                input,
+                weight_data,
+                weight_type,
+                weight_stride,
+                output,
+                n_threads,
+            );
+        }
+        _ => {
+            return Err(format!("Unsupported weight type: {:?}", weight_type));
+        }
+    }
+    Ok(())
+}
+
 /// Linear layer with F32 input (quantizes internally)
 pub fn linear_f32(
     input: &[f32],
