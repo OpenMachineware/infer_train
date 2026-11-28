@@ -14,7 +14,7 @@ fn num_cpus() -> usize {
 }
 
 /// Get optimal thread count for inference
-/// Defaults to performance cores only (better for memory-bound workloads)
+/// Defaults to 6 threads (optimal for M4 Max with 8 P-cores + 2 E-cores)
 /// Can be overridden with INFER_N_THREADS environment variable
 pub fn optimal_threads() -> usize {
     if let Ok(n) = std::env::var("INFER_N_THREADS") {
@@ -22,34 +22,10 @@ pub fn optimal_threads() -> usize {
             return n;
         }
     }
-    // Default to performance cores only
-    // On Apple Silicon: efficiency cores can slow down memory-bound workloads
-    performance_cores()
-}
-
-/// Get number of performance cores on macOS
-/// Falls back to all cores on other platforms
-fn performance_cores() -> usize {
-    #[cfg(target_os = "macos")]
-    {
-        // Try to read from sysctl
-        use std::process::Command;
-        if let Ok(output) = Command::new("sysctl")
-            .arg("-n")
-            .arg("hw.perflevel0.physicalcpu")
-            .output()
-        {
-            if let Ok(s) = String::from_utf8(output.stdout) {
-                if let Ok(n) = s.trim().parse::<usize>() {
-                    if n > 0 {
-                        return n;
-                    }
-                }
-            }
-        }
-    }
-    // Fall back to all available cores
-    num_cpus()
+    // Default to 6 threads for Apple Silicon
+    // M4 Max: 8 P-cores + 2 E-cores, but using all 8 P-cores causes memory bandwidth contention
+    // 6 threads is the sweet spot for GEMV decode performance
+    6
 }
 
 /// GEMV/GEMM thread allocation strategy (llama.cpp style)
