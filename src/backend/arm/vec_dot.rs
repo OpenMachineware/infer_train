@@ -11,23 +11,6 @@ use std::arch::aarch64::*;
 
 use crate::types::*;
 
-/// Macro for inline SDOT instruction (zero function call overhead)
-/// vdotq_s32 is unstable in Rust, so we use inline assembly directly in the call site
-#[cfg(target_arch = "aarch64")]
-macro_rules! vdotq_s32_inline {
-    ($acc:expr, $a:expr, $b:expr) => {{
-        let mut result = $acc;
-        ::std::arch::asm!(
-            "sdot {0}.4s, {1}.16b, {2}.16b",
-            inout(vreg) result,
-            in(vreg) $a,
-            in(vreg) $b,
-            options(pure, nomem, preserves_flags)
-        );
-        result
-    }};
-}
-
 /// Prefetch for read with L1 locality
 /// Equivalent to __builtin_prefetch(ptr, 0, 1) in C
 /// PRFM (Prefetch Memory) instruction with PLDL1KEEP policy
@@ -200,12 +183,12 @@ pub unsafe fn vec_dot_q4_0_q8_0_neon(x: &[BlockQ4_0], y: &[BlockQ8_0]) -> f32 {
 
         // Dot product using parallel SDOT for better ILP
         let p_0 = vaddq_s32(
-            vdotq_s32_inline!(vzero, v0_0ls, v1_0l),
-            vdotq_s32_inline!(vzero, v0_0hs, v1_0h),
+            vdotq_s32(vzero, v0_0ls, v1_0l),
+            vdotq_s32(vzero, v0_0hs, v1_0h),
         );
         let p_1 = vaddq_s32(
-            vdotq_s32_inline!(vzero, v0_1ls, v1_1l),
-            vdotq_s32_inline!(vzero, v0_1hs, v1_1h),
+            vdotq_s32(vzero, v0_1ls, v1_1l),
+            vdotq_s32(vzero, v0_1hs, v1_1h),
         );
 
         // Convert to f32 and accumulate with interleaved FP16 conversion
@@ -231,8 +214,8 @@ pub unsafe fn vec_dot_q4_0_q8_0_neon(x: &[BlockQ4_0], y: &[BlockQ8_0]) -> f32 {
         let vy0 = vld1q_s8(block_y.qs.as_ptr());
         let vy1 = vld1q_s8(block_y.qs.as_ptr().add(16));
 
-        let acc0 = vdotq_s32_inline!(vzero, vxl, vy0);
-        let acc1 = vdotq_s32_inline!(vzero, vxh, vy1);
+        let acc0 = vdotq_s32(vzero, vxl, vy0);
+        let acc1 = vdotq_s32(vzero, vxh, vy1);
 
         let dx = fp16_to_fp32(block_x.d);
         let dy = fp16_to_fp32(block_y.d);
@@ -306,8 +289,8 @@ pub unsafe fn vec_dot_q4_k_q8_k_neon(
         );
         let min_sum = vaddvq_s32(prod);
 
-        // Get scales from utmp
-        let mut scales = utmp.as_ptr() as *const u8;
+        // Get scales from utmp (use indexed access like llama.cpp)
+        let scales = utmp.as_ptr() as *const u8;
 
         let mut q4 = x_i.qs.as_ptr();
         let mut q8 = y_i.qs.as_ptr();
@@ -315,7 +298,7 @@ pub unsafe fn vec_dot_q4_k_q8_k_neon(
         let mut sumi1 = 0i32;
         let mut sumi2 = 0i32;
 
-        for _ in 0..4 {
+        for j in 0..4 {
             let q4bits = vld1q_u8_x2(q4);
             q4 = q4.add(32);
 
@@ -327,13 +310,10 @@ pub unsafe fn vec_dot_q4_k_q8_k_neon(
             q8 = q8.add(32);
 
             // Chained SDOT exactly like llama.cpp
-            let p1 = vdotq_s32_inline!(
-                vdotq_s32_inline!(vzero, q4l_0, q8bytes.0),
-                q4l_1,
-                q8bytes.1
-            );
-            sumi1 += vaddvq_s32(p1) * *scales as i32;
-            scales = scales.add(1);
+            let p1 =
+                vdotq_s32(vdotq_s32(vzero, q4l_0, q8bytes.0), q4l_1, q8bytes.1);
+            // Indexed access like llama.cpp: scales[2*j+0]
+            sumi1 += vaddvq_s32(p1) * *scales.add(2 * j) as i32;
 
             // Second q8 load for high nibbles
             let q8bytes = vld1q_s8_x2(q8);
@@ -343,13 +323,10 @@ pub unsafe fn vec_dot_q4_k_q8_k_neon(
             let q4h_1 = vreinterpretq_s8_u8(vshrq_n_u8(q4bits.1, 4));
 
             // Chained SDOT exactly like llama.cpp
-            let p2 = vdotq_s32_inline!(
-                vdotq_s32_inline!(vzero, q4h_0, q8bytes.0),
-                q4h_1,
-                q8bytes.1
-            );
-            sumi2 += vaddvq_s32(p2) * *scales as i32;
-            scales = scales.add(1);
+            let p2 =
+                vdotq_s32(vdotq_s32(vzero, q4h_0, q8bytes.0), q4h_1, q8bytes.1);
+            // Indexed access like llama.cpp: scales[2*j+1]
+            sumi2 += vaddvq_s32(p2) * *scales.add(2 * j + 1) as i32;
         }
 
         sum += d * (sumi1 + sumi2) as f32 - dmin * min_sum as f32;
@@ -460,17 +437,17 @@ pub unsafe fn vec_dot_q5_k_q8_k_neon(
             // Chained SDOT exactly like llama.cpp, with scale pointer increment
             let scale0 = *scales;
             scales = scales.add(1);
-            sumi += vaddvq_s32(vdotq_s32_inline!(
-                vdotq_s32_inline!(mzero, q5bytes_0, q8bytes.0),
+            sumi += vaddvq_s32(vdotq_s32(
+                vdotq_s32(mzero, q5bytes_0, q8bytes.0),
                 q5bytes_1,
-                q8bytes.1
+                q8bytes.1,
             )) * scale0 as i32;
             let scale1 = *scales;
             scales = scales.add(1);
-            sumi += vaddvq_s32(vdotq_s32_inline!(
-                vdotq_s32_inline!(mzero, q5bytes_2, q8bytes.2),
+            sumi += vaddvq_s32(vdotq_s32(
+                vdotq_s32(mzero, q5bytes_2, q8bytes.2),
                 q5bytes_3,
-                q8bytes.3
+                q8bytes.3,
             )) * scale1 as i32;
         }
 
@@ -554,30 +531,22 @@ pub unsafe fn vec_dot_q6_k_q8_k_neon(
 
             // Dot products with scales (inline macro for zero overhead)
             let scale_idx = j * 8;
-            isum +=
-                vaddvq_s32(vdotq_s32_inline!(vzero, q6bytes_0, q8bytes_lo.0))
-                    * *scales.add(scale_idx) as i32;
-            isum +=
-                vaddvq_s32(vdotq_s32_inline!(vzero, q6bytes_1, q8bytes_lo.1))
-                    * *scales.add(scale_idx + 1) as i32;
-            isum +=
-                vaddvq_s32(vdotq_s32_inline!(vzero, q6bytes_2, q8bytes_lo.2))
-                    * *scales.add(scale_idx + 2) as i32;
-            isum +=
-                vaddvq_s32(vdotq_s32_inline!(vzero, q6bytes_3, q8bytes_lo.3))
-                    * *scales.add(scale_idx + 3) as i32;
-            isum +=
-                vaddvq_s32(vdotq_s32_inline!(vzero, q6bytes_4, q8bytes_hi.0))
-                    * *scales.add(scale_idx + 4) as i32;
-            isum +=
-                vaddvq_s32(vdotq_s32_inline!(vzero, q6bytes_5, q8bytes_hi.1))
-                    * *scales.add(scale_idx + 5) as i32;
-            isum +=
-                vaddvq_s32(vdotq_s32_inline!(vzero, q6bytes_6, q8bytes_hi.2))
-                    * *scales.add(scale_idx + 6) as i32;
-            isum +=
-                vaddvq_s32(vdotq_s32_inline!(vzero, q6bytes_7, q8bytes_hi.3))
-                    * *scales.add(scale_idx + 7) as i32;
+            isum += vaddvq_s32(vdotq_s32(vzero, q6bytes_0, q8bytes_lo.0))
+                * *scales.add(scale_idx) as i32;
+            isum += vaddvq_s32(vdotq_s32(vzero, q6bytes_1, q8bytes_lo.1))
+                * *scales.add(scale_idx + 1) as i32;
+            isum += vaddvq_s32(vdotq_s32(vzero, q6bytes_2, q8bytes_lo.2))
+                * *scales.add(scale_idx + 2) as i32;
+            isum += vaddvq_s32(vdotq_s32(vzero, q6bytes_3, q8bytes_lo.3))
+                * *scales.add(scale_idx + 3) as i32;
+            isum += vaddvq_s32(vdotq_s32(vzero, q6bytes_4, q8bytes_hi.0))
+                * *scales.add(scale_idx + 4) as i32;
+            isum += vaddvq_s32(vdotq_s32(vzero, q6bytes_5, q8bytes_hi.1))
+                * *scales.add(scale_idx + 5) as i32;
+            isum += vaddvq_s32(vdotq_s32(vzero, q6bytes_6, q8bytes_hi.2))
+                * *scales.add(scale_idx + 6) as i32;
+            isum += vaddvq_s32(vdotq_s32(vzero, q6bytes_7, q8bytes_hi.3))
+                * *scales.add(scale_idx + 7) as i32;
         }
 
         // Compute bias correction using pre-computed block sums (bsums) with SIMD
@@ -656,16 +625,10 @@ pub unsafe fn vec_dot_iq4_xs_q8_k_neon(
             let q4b_2 = vqtbl1q_s8(values, vandq_u8(q4bits.1, m4b));
             let q4b_3 = vqtbl1q_s8(values, vshrq_n_u8(q4bits.1, 4));
 
-            let prod_1 = vdotq_s32_inline!(
-                vdotq_s32_inline!(vzero, q4b_0, q8bytes.0),
-                q4b_1,
-                q8bytes.1
-            );
-            let prod_2 = vdotq_s32_inline!(
-                vdotq_s32_inline!(vzero, q4b_2, q8bytes.2),
-                q4b_3,
-                q8bytes.3
-            );
+            let prod_1 =
+                vdotq_s32(vdotq_s32(vzero, q4b_0, q8bytes.0), q4b_1, q8bytes.1);
+            let prod_2 =
+                vdotq_s32(vdotq_s32(vzero, q4b_2, q8bytes.2), q4b_3, q8bytes.3);
 
             let ls1 = ((x[ibl].scales_l[ib] & 0x0F) as i32
                 | (((h as i32) << 4) & 0x30))
@@ -846,8 +809,8 @@ pub unsafe fn vec_dot_q4_k_q8_k_blocks(
             q8 = q8.add(32);
 
             // Parallel SDOT for better instruction-level parallelism
-            let p1a = vdotq_s32_inline!(vzero, q4l_0, q8bytes.0);
-            let p1b = vdotq_s32_inline!(vzero, q4l_1, q8bytes.1);
+            let p1a = vdotq_s32(vzero, q4l_0, q8bytes.0);
+            let p1b = vdotq_s32(vzero, q4l_1, q8bytes.1);
             sumi1 +=
                 vaddvq_s32(vaddq_s32(p1a, p1b)) * *scales.add(j * 2) as i32;
 
@@ -858,8 +821,8 @@ pub unsafe fn vec_dot_q4_k_q8_k_blocks(
             let q4h_1 = vreinterpretq_s8_u8(vshrq_n_u8(q4bits.1, 4));
 
             // Parallel SDOT for better instruction-level parallelism
-            let p2a = vdotq_s32_inline!(vzero, q4h_0, q8bytes.0);
-            let p2b = vdotq_s32_inline!(vzero, q4h_1, q8bytes.1);
+            let p2a = vdotq_s32(vzero, q4h_0, q8bytes.0);
+            let p2b = vdotq_s32(vzero, q4h_1, q8bytes.1);
             sumi2 +=
                 vaddvq_s32(vaddq_s32(p2a, p2b)) * *scales.add(j * 2 + 1) as i32;
         }
@@ -1300,15 +1263,15 @@ pub unsafe fn vec_dot_q4_k_q8_k_2rows_1input(
                         vreinterpretq_s8_s64(vzip2q_s64(vx0_s64, vx1_s64));
 
                     // Use SDOT for single input (MMLA needs two inputs)
-                    let p0 = vdotq_s32_inline!(
+                    let p0 = vdotq_s32(
                         vdupq_n_s32(0),
                         vx0[idx],
-                        if l == 0 { vy.0 } else { vy.1 }
+                        if l == 0 { vy.0 } else { vy.1 },
                     );
-                    let p1 = vdotq_s32_inline!(
+                    let p1 = vdotq_s32(
                         vdupq_n_s32(0),
                         vx1[idx],
-                        if l == 0 { vy.0 } else { vy.1 }
+                        if l == 0 { vy.0 } else { vy.1 },
                     );
 
                     sumi0 += vaddvq_s32(p0) * scale0;
@@ -1495,56 +1458,40 @@ pub unsafe fn vec_dot_q6_k_q8_k_2rows_1input(
 
             // Dot products with scales for row 0
             let scale_idx = j * 8;
-            isum0 +=
-                vaddvq_s32(vdotq_s32_inline!(vzero, q6bytes0_0, q8bytes.0))
-                    * *x0_i.scales.as_ptr().add(scale_idx) as i32;
-            isum0 +=
-                vaddvq_s32(vdotq_s32_inline!(vzero, q6bytes0_1, q8bytes.1))
-                    * *x0_i.scales.as_ptr().add(scale_idx + 1) as i32;
-            isum0 +=
-                vaddvq_s32(vdotq_s32_inline!(vzero, q6bytes0_2, q8bytes.2))
-                    * *x0_i.scales.as_ptr().add(scale_idx + 2) as i32;
-            isum0 +=
-                vaddvq_s32(vdotq_s32_inline!(vzero, q6bytes0_3, q8bytes.3))
-                    * *x0_i.scales.as_ptr().add(scale_idx + 3) as i32;
-            isum0 +=
-                vaddvq_s32(vdotq_s32_inline!(vzero, q6bytes0_4, q8bytes.0))
-                    * *x0_i.scales.as_ptr().add(scale_idx + 4) as i32;
-            isum0 +=
-                vaddvq_s32(vdotq_s32_inline!(vzero, q6bytes0_5, q8bytes.1))
-                    * *x0_i.scales.as_ptr().add(scale_idx + 5) as i32;
-            isum0 +=
-                vaddvq_s32(vdotq_s32_inline!(vzero, q6bytes0_6, q8bytes.2))
-                    * *x0_i.scales.as_ptr().add(scale_idx + 6) as i32;
-            isum0 +=
-                vaddvq_s32(vdotq_s32_inline!(vzero, q6bytes0_7, q8bytes.3))
-                    * *x0_i.scales.as_ptr().add(scale_idx + 7) as i32;
+            isum0 += vaddvq_s32(vdotq_s32(vzero, q6bytes0_0, q8bytes.0))
+                * *x0_i.scales.as_ptr().add(scale_idx) as i32;
+            isum0 += vaddvq_s32(vdotq_s32(vzero, q6bytes0_1, q8bytes.1))
+                * *x0_i.scales.as_ptr().add(scale_idx + 1) as i32;
+            isum0 += vaddvq_s32(vdotq_s32(vzero, q6bytes0_2, q8bytes.2))
+                * *x0_i.scales.as_ptr().add(scale_idx + 2) as i32;
+            isum0 += vaddvq_s32(vdotq_s32(vzero, q6bytes0_3, q8bytes.3))
+                * *x0_i.scales.as_ptr().add(scale_idx + 3) as i32;
+            isum0 += vaddvq_s32(vdotq_s32(vzero, q6bytes0_4, q8bytes.0))
+                * *x0_i.scales.as_ptr().add(scale_idx + 4) as i32;
+            isum0 += vaddvq_s32(vdotq_s32(vzero, q6bytes0_5, q8bytes.1))
+                * *x0_i.scales.as_ptr().add(scale_idx + 5) as i32;
+            isum0 += vaddvq_s32(vdotq_s32(vzero, q6bytes0_6, q8bytes.2))
+                * *x0_i.scales.as_ptr().add(scale_idx + 6) as i32;
+            isum0 += vaddvq_s32(vdotq_s32(vzero, q6bytes0_7, q8bytes.3))
+                * *x0_i.scales.as_ptr().add(scale_idx + 7) as i32;
 
             // Dot products with scales for row 1
-            isum1 +=
-                vaddvq_s32(vdotq_s32_inline!(vzero, q6bytes1_0, q8bytes.0))
-                    * *x1_i.scales.as_ptr().add(scale_idx) as i32;
-            isum1 +=
-                vaddvq_s32(vdotq_s32_inline!(vzero, q6bytes1_1, q8bytes.1))
-                    * *x1_i.scales.as_ptr().add(scale_idx + 1) as i32;
-            isum1 +=
-                vaddvq_s32(vdotq_s32_inline!(vzero, q6bytes1_2, q8bytes.2))
-                    * *x1_i.scales.as_ptr().add(scale_idx + 2) as i32;
-            isum1 +=
-                vaddvq_s32(vdotq_s32_inline!(vzero, q6bytes1_3, q8bytes.3))
-                    * *x1_i.scales.as_ptr().add(scale_idx + 3) as i32;
-            isum1 +=
-                vaddvq_s32(vdotq_s32_inline!(vzero, q6bytes1_4, q8bytes.0))
-                    * *x1_i.scales.as_ptr().add(scale_idx + 4) as i32;
-            isum1 +=
-                vaddvq_s32(vdotq_s32_inline!(vzero, q6bytes1_5, q8bytes.1))
-                    * *x1_i.scales.as_ptr().add(scale_idx + 5) as i32;
-            isum1 +=
-                vaddvq_s32(vdotq_s32_inline!(vzero, q6bytes1_6, q8bytes.2))
-                    * *x1_i.scales.as_ptr().add(scale_idx + 6) as i32;
-            isum1 +=
-                vaddvq_s32(vdotq_s32_inline!(vzero, q6bytes1_7, q8bytes.3))
-                    * *x1_i.scales.as_ptr().add(scale_idx + 7) as i32;
+            isum1 += vaddvq_s32(vdotq_s32(vzero, q6bytes1_0, q8bytes.0))
+                * *x1_i.scales.as_ptr().add(scale_idx) as i32;
+            isum1 += vaddvq_s32(vdotq_s32(vzero, q6bytes1_1, q8bytes.1))
+                * *x1_i.scales.as_ptr().add(scale_idx + 1) as i32;
+            isum1 += vaddvq_s32(vdotq_s32(vzero, q6bytes1_2, q8bytes.2))
+                * *x1_i.scales.as_ptr().add(scale_idx + 2) as i32;
+            isum1 += vaddvq_s32(vdotq_s32(vzero, q6bytes1_3, q8bytes.3))
+                * *x1_i.scales.as_ptr().add(scale_idx + 3) as i32;
+            isum1 += vaddvq_s32(vdotq_s32(vzero, q6bytes1_4, q8bytes.0))
+                * *x1_i.scales.as_ptr().add(scale_idx + 4) as i32;
+            isum1 += vaddvq_s32(vdotq_s32(vzero, q6bytes1_5, q8bytes.1))
+                * *x1_i.scales.as_ptr().add(scale_idx + 5) as i32;
+            isum1 += vaddvq_s32(vdotq_s32(vzero, q6bytes1_6, q8bytes.2))
+                * *x1_i.scales.as_ptr().add(scale_idx + 6) as i32;
+            isum1 += vaddvq_s32(vdotq_s32(vzero, q6bytes1_7, q8bytes.3))
+                * *x1_i.scales.as_ptr().add(scale_idx + 7) as i32;
         }
 
         // Compute bias correction for row 0

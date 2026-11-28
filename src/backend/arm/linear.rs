@@ -205,8 +205,10 @@ pub fn linear_q8_k(
 
     match weight_type {
         QuantType::Q6_K => unsafe {
-            // Multi-threading for medium-large GEMVs (512-4096 output)
-            let use_threads = if out_features > 512 { n_threads } else { 1 };
+            // Disable multi-threading for single-token GEMV
+            // Thread sync overhead (~50us) exceeds compute time for typical GEMVs
+            // TODO: Implement graph-level thread coordination for true parallelism
+            let use_threads = 1;
             gemv::gemv_q6_k_transposed(
                 weight_data,
                 weight_stride,
@@ -218,8 +220,10 @@ pub fn linear_q8_k(
             );
         },
         QuantType::Q5_K => unsafe {
-            // Multi-threading for medium-large GEMVs (512-4096 output)
-            let use_threads = if out_features > 512 { n_threads } else { 1 };
+            // Disable multi-threading for single-token GEMV
+            // Thread sync overhead (~50us) exceeds compute time for typical GEMVs
+            // TODO: Implement graph-level thread coordination for true parallelism
+            let use_threads = 1;
             gemv::gemv_q5_k_transposed(
                 weight_data,
                 weight_stride,
@@ -231,8 +235,10 @@ pub fn linear_q8_k(
             );
         },
         QuantType::Q4_K => unsafe {
-            // Multi-threading for medium-large GEMVs (512-4096 output)
-            let use_threads = if out_features > 512 { n_threads } else { 1 };
+            // Disable multi-threading for single-token GEMV
+            // Thread sync overhead (~50us) exceeds compute time for typical GEMVs
+            // TODO: Implement graph-level thread coordination for true parallelism
+            let use_threads = 1;
             gemv::gemv_q4_k_transposed(
                 weight_data,
                 weight_stride,
@@ -244,8 +250,10 @@ pub fn linear_q8_k(
             );
         },
         QuantType::IQ4_XS => unsafe {
-            // Multi-threading for medium-large GEMVs (512-4096 output)
-            let use_threads = if out_features > 512 { n_threads } else { 1 };
+            // Disable multi-threading for single-token GEMV
+            // Thread sync overhead (~50us) exceeds compute time for typical GEMVs
+            // TODO: Implement graph-level thread coordination for true parallelism
+            let use_threads = 1;
             gemv::gemv_iq4_xs_transposed(
                 weight_data,
                 weight_stride,
