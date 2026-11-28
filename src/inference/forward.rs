@@ -6,8 +6,10 @@
 use std::cell::RefCell;
 
 use crate::backend::arm::{
-    activation::silu_f32_inplace, flash_attn::flash_attn_f32, linear, quant,
-    rms_norm, rope::rope_f32_inplace,
+    activation::silu_f32_inplace,
+    flash_attn::{flash_attn_f32, flash_attn_multihead_causal_tiled},
+    linear, quant, rms_norm,
+    rope::rope_f32_inplace,
 };
 use crate::inference::{
     LayerDebugState, QuantFormat, QuantizedInput, QuantizedInputBatch,
@@ -396,6 +398,10 @@ impl ForwardExecutor {
                 block.d = 0;
                 block.qs.fill(0);
             }
+        }
+        // Reset timing statistics
+        if let Some(ref mut timing) = *self.timing.borrow_mut() {
+            timing.ops.clear();
         }
     }
 
@@ -886,11 +892,13 @@ impl ForwardExecutor {
             let src_offset = h * head_dim;
             let dst_offset = h * self.kv_capacity * head_dim + kv_head_offset;
 
-            // FP32 cache update
-            self.kv_cache_k[layer_idx][dst_offset..dst_offset + head_dim]
-                .copy_from_slice(&k[src_offset..src_offset + head_dim]);
-            self.kv_cache_v[layer_idx][dst_offset..dst_offset + head_dim]
-                .copy_from_slice(&v[src_offset..src_offset + head_dim]);
+            // FP32 cache update (only if not using quantized KV)
+            if !self.use_quant_kv {
+                self.kv_cache_k[layer_idx][dst_offset..dst_offset + head_dim]
+                    .copy_from_slice(&k[src_offset..src_offset + head_dim]);
+                self.kv_cache_v[layer_idx][dst_offset..dst_offset + head_dim]
+                    .copy_from_slice(&v[src_offset..src_offset + head_dim]);
+            }
 
             // Quantized KV cache update (Q8_0)
             if self.use_quant_kv {
@@ -920,7 +928,7 @@ impl ForwardExecutor {
             self.arena.alloc_zeroed(n_heads * head_dim);
 
         if self.use_quant_kv {
-            // Use quantized KV cache with optimized attention
+            // Use quantized KV cache with optimized attention (thread-local buffers)
             use crate::backend::arm::flash_attn::flash_attn_q8_0_optimized;
 
             for h in 0..n_heads {
@@ -1199,53 +1207,53 @@ impl ForwardExecutor {
         let ffn_out = &mut batch_ffn_out[..batch_len];
 
         // Batch attention norm
-        time_op!("attn_norm", {
-            self.rms_norm_batch(
-                &self.hidden_buf_batch,
-                &weights.attn_norm,
-                normed_attn,
-                n_tokens,
-            )?;
-        });
+        let t_norm = std::time::Instant::now();
+        self.rms_norm_batch(
+            &self.hidden_buf_batch,
+            &weights.attn_norm,
+            normed_attn,
+            n_tokens,
+        )?;
+        self.time_op("attn_norm", t_norm.elapsed().as_micros() as u64);
 
         // Quantize batch input
         let quant_type = self.get_weight_quant_type(&weights.attn_q);
-        time_op!("quant", {
-            quantize_input_batch(
-                normed_attn,
-                hidden_size,
-                n_tokens,
-                quant_type,
-                &mut self.quant_buf_batch,
-            )?;
-        });
+        let t_quant = std::time::Instant::now();
+        quantize_input_batch(
+            normed_attn,
+            hidden_size,
+            n_tokens,
+            quant_type,
+            &mut self.quant_buf_batch,
+        )?;
+        self.time_op("quant", t_quant.elapsed().as_micros() as u64);
         let quant_format = self.quant_buf_batch.active;
         let in_features = hidden_size;
 
         // Batch QKV projections using tiled GEMV
-        time_op!("qkv_proj", {
-            self.linear_quantized_batch(
-                quant_format,
-                in_features,
-                n_tokens,
-                &weights.attn_q,
-                q,
-            )?;
-            self.linear_quantized_batch(
-                quant_format,
-                in_features,
-                n_tokens,
-                &weights.attn_k,
-                k,
-            )?;
-            self.linear_quantized_batch(
-                quant_format,
-                in_features,
-                n_tokens,
-                &weights.attn_v,
-                v,
-            )?;
-        });
+        let t_qkv = std::time::Instant::now();
+        self.linear_quantized_batch(
+            quant_format,
+            in_features,
+            n_tokens,
+            &weights.attn_q,
+            q,
+        )?;
+        self.linear_quantized_batch(
+            quant_format,
+            in_features,
+            n_tokens,
+            &weights.attn_k,
+            k,
+        )?;
+        self.linear_quantized_batch(
+            quant_format,
+            in_features,
+            n_tokens,
+            &weights.attn_v,
+            v,
+        )?;
+        self.time_op("qkv_proj", t_qkv.elapsed().as_micros() as u64);
 
         // Add Q/K/V bias if present (batch version)
         self.add_bias_batch(q, &weights.attn_q_bias, n_tokens)?;
@@ -1258,24 +1266,24 @@ impl ForwardExecutor {
             && self.model.get_tensor(&weights.attn_k_norm).is_some();
 
         if has_qk_norm {
-            time_op!("qk_norm", {
-                self.qk_norm_batch(
-                    q,
-                    &weights.attn_q_norm,
-                    n_heads,
-                    head_dim,
-                    n_tokens,
-                    q_normed,
-                )?;
-                self.qk_norm_batch(
-                    k,
-                    &weights.attn_k_norm,
-                    n_kv_heads,
-                    head_dim,
-                    n_tokens,
-                    k_normed,
-                )?;
-            });
+            let t_qk_norm = std::time::Instant::now();
+            self.qk_norm_batch(
+                q,
+                &weights.attn_q_norm,
+                n_heads,
+                head_dim,
+                n_tokens,
+                q_normed,
+            )?;
+            self.qk_norm_batch(
+                k,
+                &weights.attn_k_norm,
+                n_kv_heads,
+                head_dim,
+                n_tokens,
+                k_normed,
+            )?;
+            self.time_op("qk_norm", t_qk_norm.elapsed().as_micros() as u64);
         } else {
             // Copy q and k to q_normed and k_normed without norm
             q_normed[..q.len()].copy_from_slice(q);
@@ -1283,92 +1291,76 @@ impl ForwardExecutor {
         }
 
         // Batch RoPE with position offsets
-        time_op!("rope", {
-            for token_idx in 0..n_tokens {
-                let pos = self.seq_pos + token_idx;
-                rope_f32_inplace(
-                    &mut q_normed[token_idx * n_heads * head_dim
-                        ..(token_idx + 1) * n_heads * head_dim],
-                    pos,
-                    head_dim,
-                    head_dim,
-                    config.rope_freq_base,
-                );
-                rope_f32_inplace(
-                    &mut k_normed[token_idx * n_kv_heads * head_dim
-                        ..(token_idx + 1) * n_kv_heads * head_dim],
-                    pos,
-                    head_dim,
-                    head_dim,
-                    config.rope_freq_base,
-                );
-            }
-        });
+        let t_rope = std::time::Instant::now();
+        for token_idx in 0..n_tokens {
+            let pos = self.seq_pos + token_idx;
+            rope_f32_inplace(
+                &mut q_normed[token_idx * n_heads * head_dim
+                    ..(token_idx + 1) * n_heads * head_dim],
+                pos,
+                head_dim,
+                head_dim,
+                config.rope_freq_base,
+            );
+            rope_f32_inplace(
+                &mut k_normed[token_idx * n_kv_heads * head_dim
+                    ..(token_idx + 1) * n_kv_heads * head_dim],
+                pos,
+                head_dim,
+                head_dim,
+                config.rope_freq_base,
+            );
+        }
+        self.time_op("rope", t_rope.elapsed().as_micros() as u64);
 
         // Batch KV cache update
-        time_op!("kv_cache", {
-            for token_idx in 0..n_tokens {
-                let kv_pos = self.seq_pos + token_idx;
-                let kv_offset = kv_pos * head_dim;
-                for h in 0..n_kv_heads {
-                    let src_offset =
-                        token_idx * n_kv_heads * head_dim + h * head_dim;
-                    let dst_offset =
-                        h * self.kv_capacity * head_dim + kv_offset;
-                    self.kv_cache_k[layer_idx]
-                        [dst_offset..dst_offset + head_dim]
-                        .copy_from_slice(
-                            &k_normed[src_offset..src_offset + head_dim],
-                        );
-                    self.kv_cache_v[layer_idx]
-                        [dst_offset..dst_offset + head_dim]
-                        .copy_from_slice(
-                            &v[token_idx * n_kv_heads * head_dim + h * head_dim
-                                ..token_idx * n_kv_heads * head_dim
-                                    + (h + 1) * head_dim],
-                        );
-                }
-            }
-        });
-
-        // Batch attention (simplified: process each token)
-        time_op!("attention", {
-            for token_idx in 0..n_tokens {
-                let cur_pos = self.seq_pos + token_idx + 1;
-                for h in 0..n_heads {
-                    let kv_head_idx = h * n_kv_heads / n_heads;
-                    let k_cache = &self.kv_cache_k[layer_idx]
-                        [kv_head_idx * self.kv_capacity * head_dim..];
-                    let v_cache = &self.kv_cache_v[layer_idx]
-                        [kv_head_idx * self.kv_capacity * head_dim..];
-                    flash_attn_f32(
-                        &q_normed[token_idx * n_heads * head_dim + h * head_dim
-                            ..token_idx * n_heads * head_dim
-                                + (h + 1) * head_dim],
-                        &k_cache[..cur_pos * head_dim],
-                        &v_cache[..cur_pos * head_dim],
-                        None,
-                        &mut attn_output[token_idx * n_heads * head_dim
-                            + h * head_dim
-                            ..token_idx * n_heads * head_dim
-                                + (h + 1) * head_dim],
-                        head_dim,
-                        cur_pos,
-                        1.0 / (head_dim as f32).sqrt(),
+        let t_kv = std::time::Instant::now();
+        for token_idx in 0..n_tokens {
+            let kv_pos = self.seq_pos + token_idx;
+            let kv_offset = kv_pos * head_dim;
+            for h in 0..n_kv_heads {
+                let src_offset =
+                    token_idx * n_kv_heads * head_dim + h * head_dim;
+                let dst_offset = h * self.kv_capacity * head_dim + kv_offset;
+                self.kv_cache_k[layer_idx][dst_offset..dst_offset + head_dim]
+                    .copy_from_slice(
+                        &k_normed[src_offset..src_offset + head_dim],
                     );
-                }
+                self.kv_cache_v[layer_idx][dst_offset..dst_offset + head_dim]
+                    .copy_from_slice(
+                        &v[token_idx * n_kv_heads * head_dim + h * head_dim
+                            ..token_idx * n_kv_heads * head_dim
+                                + (h + 1) * head_dim],
+                    );
             }
-        });
+        }
+        self.time_op("kv_cache", t_kv.elapsed().as_micros() as u64);
+
+        // Batch attention using tiled flash attention (optimized for prefill)
+        let t_attn = std::time::Instant::now();
+        flash_attn_multihead_causal_tiled(
+            q_normed,
+            &self.kv_cache_k[layer_idx],
+            &self.kv_cache_v[layer_idx],
+            attn_output,
+            n_tokens,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            self.seq_pos, // KV offset
+            1.0 / (head_dim as f32).sqrt(),
+        );
+        self.time_op("attention", t_attn.elapsed().as_micros() as u64);
 
         // Batch output projection
-        time_op!("o_proj", {
-            self.linear_batch(
-                attn_output,
-                n_tokens,
-                &weights.attn_output,
-                attn_out,
-            )?;
-        });
+        let t_o = std::time::Instant::now();
+        self.linear_batch(
+            attn_output,
+            n_tokens,
+            &weights.attn_output,
+            attn_out,
+        )?;
+        self.time_op("o_proj", t_o.elapsed().as_micros() as u64);
 
         // Batch residual
         for i in 0..n_tokens * hidden_size {
@@ -1376,57 +1368,57 @@ impl ForwardExecutor {
         }
 
         // Batch FFN norm
-        time_op!("ffn_norm", {
-            self.rms_norm_batch(
-                &self.hidden_buf_batch,
-                &weights.ffn_norm,
-                normed_ffn,
-                n_tokens,
-            )?;
-        });
+        let t_ffn_norm = std::time::Instant::now();
+        self.rms_norm_batch(
+            &self.hidden_buf_batch,
+            &weights.ffn_norm,
+            normed_ffn,
+            n_tokens,
+        )?;
+        self.time_op("ffn_norm", t_ffn_norm.elapsed().as_micros() as u64);
 
         // Quantize FFN batch input
-        time_op!("ffn_quant", {
-            quantize_input_batch(
-                normed_ffn,
-                hidden_size,
-                n_tokens,
-                quant_type,
-                &mut self.quant_buf_batch,
-            )?;
-        });
+        let t_ffn_quant = std::time::Instant::now();
+        quantize_input_batch(
+            normed_ffn,
+            hidden_size,
+            n_tokens,
+            quant_type,
+            &mut self.quant_buf_batch,
+        )?;
+        self.time_op("ffn_quant", t_ffn_quant.elapsed().as_micros() as u64);
         let ffn_quant_format = self.quant_buf_batch.active;
 
         // Batch Gate/Up projections
-        time_op!("gate_up_proj", {
-            self.linear_quantized_batch(
-                ffn_quant_format,
-                hidden_size,
-                n_tokens,
-                &weights.ffn_gate,
-                gate,
-            )?;
-            self.linear_quantized_batch(
-                ffn_quant_format,
-                hidden_size,
-                n_tokens,
-                &weights.ffn_up,
-                up,
-            )?;
-        });
+        let t_gate_up = std::time::Instant::now();
+        self.linear_quantized_batch(
+            ffn_quant_format,
+            hidden_size,
+            n_tokens,
+            &weights.ffn_gate,
+            gate,
+        )?;
+        self.linear_quantized_batch(
+            ffn_quant_format,
+            hidden_size,
+            n_tokens,
+            &weights.ffn_up,
+            up,
+        )?;
+        self.time_op("gate_up_proj", t_gate_up.elapsed().as_micros() as u64);
 
         // Batch SwiGLU
-        time_op!("swiglu", {
-            silu_f32_inplace(gate);
-            for i in 0..n_tokens * intermediate_size {
-                gate[i] *= up[i];
-            }
-        });
+        let t_swiglu = std::time::Instant::now();
+        silu_f32_inplace(gate);
+        for i in 0..n_tokens * intermediate_size {
+            gate[i] *= up[i];
+        }
+        self.time_op("swiglu", t_swiglu.elapsed().as_micros() as u64);
 
         // Batch Down projection
-        time_op!("down_proj", {
-            self.linear_batch(gate, n_tokens, &weights.ffn_down, ffn_out)?;
-        });
+        let t_down = std::time::Instant::now();
+        self.linear_batch(gate, n_tokens, &weights.ffn_down, ffn_out)?;
+        self.time_op("down_proj", t_down.elapsed().as_micros() as u64);
 
         // Batch residual
         for i in 0..n_tokens * hidden_size {
