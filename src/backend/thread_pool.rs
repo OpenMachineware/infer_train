@@ -13,25 +13,53 @@ fn num_cpus() -> usize {
     thread::available_parallelism().map(|p| p.get()).unwrap_or(1)
 }
 
+/// Get number of performance cores on Apple Silicon
+/// Uses hw.perflevel0.physicalcpu sysctl (same as llama.cpp)
+#[cfg(target_os = "macos")]
+fn num_perf_cores() -> Option<usize> {
+    use std::ffi::CStr;
+    let name =
+        CStr::from_bytes_with_nul(b"hw.perflevel0.physicalcpu\0").ok()?;
+    let mut num_cores: i32 = 0;
+    let mut len = std::mem::size_of::<i32>();
+    let result = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            &mut num_cores as *mut _ as *mut libc::c_void,
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if result == 0 && num_cores > 0 { Some(num_cores as usize) } else { None }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn num_perf_cores() -> Option<usize> {
+    None
+}
+
 /// Get optimal thread count for inference
-/// Can be overridden with INFER_N_THREADS environment variable
-///
-/// For Apple Silicon, using all available threads can degrade performance
-/// due to memory bandwidth contention. Testing shows 6-7 threads is optimal
-/// for M-series chips with 8+ P-cores.
-///
-/// Strategy:
+/// Matches llama.cpp's strategy:
 /// - If user sets INFER_N_THREADS, use that
-/// - Otherwise, limit to 6 threads (empirically optimal for GEMV decode)
+/// - On Apple Silicon, use number of performance cores (hw.perflevel0.physicalcpu)
+/// - Otherwise, use half of logical cores (default fallback)
 pub fn optimal_threads() -> usize {
     if let Ok(n) = std::env::var("INFER_N_THREADS") {
         if let Ok(n) = n.parse::<usize>() {
             return n;
         }
     }
-    // Default to 6 threads (optimal for GEMV decode on Apple Silicon)
-    // Using all cores causes memory bandwidth contention
-    6.min(num_cpus())
+
+    // On Apple Silicon, use performance cores only
+    // This matches llama.cpp's behavior and avoids memory bandwidth contention
+    if let Some(n) = num_perf_cores() {
+        return n;
+    }
+
+    // Default fallback: half of logical cores
+    let total = num_cpus();
+    if total <= 4 { total } else { total / 2 }
 }
 
 /// GEMV/GEMM thread allocation strategy (llama.cpp style)
@@ -508,31 +536,76 @@ impl GraphExecutor {
 }
 
 /// Execute graph operations with barrier synchronization (internal function)
-/// Called by GraphExecutor, uses global thread pool
+/// Uses global thread pool for low overhead
 pub unsafe fn execute_graph_with_barrier(
     ops: &[GraphOp],
     n_threads: usize,
     barrier: &SpinBarrier,
 ) {
-    // For now, use scoped threads for simplicity
-    // TODO: integrate with persistent thread pool for even lower overhead
-    std::thread::scope(|s| {
-        for tid in 0..n_threads {
-            s.spawn(move || {
-                for op in ops {
-                    // Work stealing: each thread claims chunks via atomic counter
-                    let counter = std::sync::atomic::AtomicUsize::new(0);
-                    loop {
-                        let chunk = counter.fetch_add(1, Ordering::Relaxed);
-                        if chunk >= op.n_chunks {
-                            break;
-                        }
-                        (op.work_fn)(chunk, tid, op.work_data);
-                    }
-                    // Wait for all threads to finish this operation
-                    barrier.wait();
-                }
-            });
+    if ops.is_empty() || n_threads <= 1 {
+        // Single-threaded: just execute sequentially
+        for op in ops {
+            for chunk in 0..op.n_chunks {
+                (op.work_fn)(chunk, 0, op.work_data);
+            }
         }
-    });
+        return;
+    }
+
+    // Pre-create counters for each op (shared across threads for work stealing)
+    // Use Box to ensure stable address
+    let counters: Box<Vec<std::sync::atomic::AtomicUsize>> = Box::new(
+        ops.iter().map(|_| std::sync::atomic::AtomicUsize::new(0)).collect(),
+    );
+
+    // Graph work structure for passing to work function
+    #[repr(C)]
+    struct GraphWork {
+        ops_ptr: *const GraphOp,
+        n_ops: usize,
+        counters_ptr: *const std::sync::atomic::AtomicUsize,
+        barrier_ptr: *const SpinBarrier,
+        n_threads: usize,
+    }
+
+    unsafe fn graph_work_fn(_chunk_idx: usize, tid: usize, data: *const u8) {
+        let work = &*(data as *const GraphWork);
+        let ops = std::slice::from_raw_parts(work.ops_ptr, work.n_ops);
+        let counters =
+            std::slice::from_raw_parts(work.counters_ptr, work.n_ops);
+        let barrier = &*work.barrier_ptr;
+
+        // Each thread processes all ops with barrier synchronization
+        for (op_idx, op) in ops.iter().enumerate() {
+            let counter = &counters[op_idx];
+            // Work stealing within this op
+            loop {
+                let chunk = counter.fetch_add(1, Ordering::Relaxed);
+                if chunk >= op.n_chunks {
+                    break;
+                }
+                (op.work_fn)(chunk, tid, op.work_data);
+            }
+            // Barrier: wait for all threads to finish this op
+            barrier.wait();
+        }
+    }
+
+    let work = GraphWork {
+        ops_ptr: ops.as_ptr(),
+        n_ops: ops.len(),
+        counters_ptr: counters.as_ptr(),
+        barrier_ptr: barrier,
+        n_threads,
+    };
+
+    // We need to wake up all n_threads workers
+    // Each thread will process all ops internally with barriers
+    // Use n_threads as n_chunks so each thread wakes up once
+    GLOBAL_POOL.execute_with_max(
+        n_threads, // Number of "chunks" = number of threads
+        n_threads,
+        graph_work_fn,
+        &work as *const _ as *const u8,
+    );
 }

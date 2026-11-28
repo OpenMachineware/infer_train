@@ -533,6 +533,37 @@ pub unsafe fn gemv_batch(ops: &[GemvOp], max_threads: usize) {
     );
 }
 
+/// Work function for GraphOp execution of a single GEMV
+/// chunk_idx: which chunk of rows to process
+/// _tid: thread ID (unused, work stealing handles distribution)
+/// work_data: pointer to GemvOp
+pub unsafe fn gemv_graph_work_fn(
+    chunk_idx: usize,
+    _tid: usize,
+    work_data: *const u8,
+) {
+    let op = &*(work_data as *const GemvOp);
+    let chunk_size = BLOCK_ROWS;
+    let row_start = chunk_idx * chunk_size;
+    let row_end = (row_start + chunk_size).min(op.out_features);
+
+    let vec_dot = op.vec_dot_fn;
+    for i in row_start..row_end {
+        let row_ptr = op.weights.add(i * op.row_stride);
+        *op.output.add(i) = vec_dot(row_ptr, op.input, op.nb);
+    }
+}
+
+/// Convert GemvOp to GraphOp for barrier-synchronized batch execution
+pub fn gemv_to_graph_op(op: &GemvOp) -> crate::backend::thread_pool::GraphOp {
+    let n_chunks = (op.out_features + BLOCK_ROWS - 1) / BLOCK_ROWS;
+    crate::backend::thread_pool::GraphOp::new(
+        n_chunks,
+        gemv_graph_work_fn,
+        op as *const GemvOp as *const u8,
+    )
+}
+
 // Legacy functions for backward compatibility
 /// Execute multiple GEMV operations for Q5_K with single synchronization
 pub unsafe fn gemv_batch_q5_k(ops: &[GemvOp], max_threads: usize) {

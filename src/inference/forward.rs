@@ -1780,7 +1780,7 @@ impl ForwardExecutor {
         };
 
         // Collect GEMV operations
-        let mut ops: Vec<crate::backend::arm::gemv::GemvOp> = Vec::new();
+        let mut gemv_ops: Vec<crate::backend::arm::gemv::GemvOp> = Vec::new();
 
         for (i, weight_name) in weight_names.iter().enumerate() {
             let tensor = self
@@ -1844,20 +1844,20 @@ impl ForwardExecutor {
                 format!("Unsupported quant type: {:?}", quant_type)
             })?;
 
-            ops.push(op);
+            gemv_ops.push(op);
         }
 
-        // Execute each GEMV separately with full thread utilization (fe3f099 style)
-        // This is faster than batch mode for single-token decode
-        for (i, _op) in ops.iter().enumerate() {
-            self.linear_quantized_with_threads(
-                quant_format,
-                in_features,
-                weight_names[i],
-                outputs[i],
-                self.n_threads,
-            )?;
-        }
+        // Convert to GraphOps and execute with barrier synchronization
+        // Uses global thread pool for low overhead
+        let graph_ops: Vec<crate::backend::thread_pool::GraphOp> = gemv_ops
+            .iter()
+            .map(crate::backend::arm::gemv::gemv_to_graph_op)
+            .collect();
+
+        // Use GraphExecutor for barrier-synchronized execution
+        let executor =
+            crate::backend::thread_pool::GraphExecutor::new(self.n_threads);
+        unsafe { executor.execute(&graph_ops) };
 
         Ok(())
     }
