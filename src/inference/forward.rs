@@ -1847,28 +1847,16 @@ impl ForwardExecutor {
             ops.push(op);
         }
 
-        // Execute all GEMVs with single sync (like llama.cpp)
-        // Supports mixed quantization types through function pointer dispatch
-        unsafe {
-            match quant_format {
-                QuantFormat::Q8_K => {
-                    // Single batch execution for all types
-                    crate::backend::arm::gemv::gemv_batch(&ops, self.n_threads);
-                }
-                QuantFormat::Q8_0 => {
-                    // Fall back to sequential for Q8_0
-                    for (i, _op) in ops.iter().enumerate() {
-                        self.linear_quantized_with_threads(
-                            quant_format,
-                            in_features,
-                            weight_names[i],
-                            outputs[i],
-                            self.n_threads,
-                        )?;
-                    }
-                }
-                QuantFormat::None => return Err("No quantized input".into()),
-            }
+        // Execute each GEMV separately with full thread utilization (fe3f099 style)
+        // This is faster than batch mode for single-token decode
+        for (i, _op) in ops.iter().enumerate() {
+            self.linear_quantized_with_threads(
+                quant_format,
+                in_features,
+                weight_names[i],
+                outputs[i],
+                self.n_threads,
+            )?;
         }
 
         Ok(())

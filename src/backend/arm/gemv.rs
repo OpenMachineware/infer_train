@@ -53,7 +53,7 @@ pub unsafe fn gemv_q4_k_transposed(
     output: &mut [f32],
     out_features: usize,
     in_features: usize,
-    max_threads: usize,
+    n_threads: usize,
 ) {
     let nb = in_features / QK_K;
     let row_stride = if weight_stride > 0 {
@@ -62,45 +62,21 @@ pub unsafe fn gemv_q4_k_transposed(
         nb * std::mem::size_of::<BlockQ4_K>()
     };
 
-    // Auto-compute thread allocation (llama.cpp style)
-    // nr0 = out_features (output dimension)
-    // nr1 = 1 (decode: single token)
-    let (n_threads, chunk_size, _parallelize_rows) =
-        crate::backend::thread_pool::gemv_thread_strategy(
-            out_features,
-            1,
-            max_threads,
-        );
+    // Simple thread allocation (fe3f099 style): use all threads if enough work
+    let chunk_size = BLOCK_ROWS;
+    let n_chunks = (out_features + chunk_size - 1) / chunk_size;
+    let use_parallel = n_threads > 1 && out_features >= BLOCK_ROWS * 2;
 
-    if n_threads <= 1 {
-        // Single-thread path
+    if !use_parallel {
         let weight_ptr = weight_data.as_ptr();
         let input_ptr = input.as_ptr() as *const u8;
 
-        for block_start in (0..out_features).step_by(chunk_size) {
-            let block_end = (block_start + chunk_size).min(out_features);
-
-            for i in block_start..block_end {
-                let row_ptr = weight_ptr.add(i * row_stride);
-
-                // Prefetch next row to L1 cache
-                if i + 8 < out_features {
-                    #[cfg(target_arch = "aarch64")]
-                    std::arch::asm!(
-                        "prfm pldl1keep, [{0}]",
-                        in(reg) weight_ptr.add((i + 8) * row_stride),
-                        options(nomem, preserves_flags)
-                    );
-                }
-
-                output[i] = vec_dot_q4_k_q8_k_raw(row_ptr, input_ptr, nb);
-            }
+        for i in 0..out_features {
+            let row_ptr = weight_ptr.add(i * row_stride);
+            output[i] = vec_dot_q4_k_q8_k_raw(row_ptr, input_ptr, nb);
         }
         return;
     }
-
-    // Parallel processing using persistent thread pool with work stealing
-    let n_chunks = (out_features + chunk_size - 1) / chunk_size;
 
     #[repr(C)]
     struct GemvWork {
@@ -120,17 +96,6 @@ pub unsafe fn gemv_q4_k_transposed(
 
         for i in block_start..block_end {
             let row_ptr = work.weight_ptr.add(i * work.row_stride);
-
-            // Prefetch next row to L1 cache
-            if i + 8 < work.out_features {
-                #[cfg(target_arch = "aarch64")]
-                std::arch::asm!(
-                    "prfm pldl1keep, [{0}]",
-                    in(reg) work.weight_ptr.add((i + 8) * work.row_stride),
-                    options(nomem, preserves_flags)
-                );
-            }
-
             *work.output_ptr.add(i) =
                 vec_dot_q4_k_q8_k_raw(row_ptr, work.input_ptr, work.nb);
         }
@@ -162,7 +127,7 @@ pub unsafe fn gemv_q5_k_transposed(
     output: &mut [f32],
     out_features: usize,
     in_features: usize,
-    max_threads: usize,
+    n_threads: usize,
 ) {
     let nb = in_features / QK_K;
     let row_stride = if weight_stride > 0 {
@@ -171,40 +136,23 @@ pub unsafe fn gemv_q5_k_transposed(
         nb * std::mem::size_of::<BlockQ5_K>()
     };
 
-    // Auto-compute thread allocation (llama.cpp style)
-    let (n_threads, chunk_size, _) =
-        crate::backend::thread_pool::gemv_thread_strategy(
-            out_features,
-            1,
-            max_threads,
-        );
+    // Simple thread allocation (fe3f099 style): use all threads if enough work
+    // This is more efficient than gemv_thread_strategy for single GEMV
+    let chunk_size = BLOCK_ROWS;
+    let n_chunks = (out_features + chunk_size - 1) / chunk_size;
+    let use_parallel = n_threads > 1 && out_features >= BLOCK_ROWS * 2;
 
-    if n_threads <= 1 {
+    if !use_parallel {
+        // Single-thread path
         let weight_ptr = weight_data.as_ptr();
         let input_ptr = input.as_ptr() as *const u8;
 
-        for block_start in (0..out_features).step_by(chunk_size) {
-            let block_end = (block_start + chunk_size).min(out_features);
-
-            for i in block_start..block_end {
-                let row_ptr = weight_ptr.add(i * row_stride);
-
-                if i + 8 < out_features {
-                    #[cfg(target_arch = "aarch64")]
-                    std::arch::asm!(
-                        "prfm pldl1keep, [{0}]",
-                        in(reg) weight_ptr.add((i + 8) * row_stride),
-                        options(nomem, preserves_flags)
-                    );
-                }
-
-                output[i] = vec_dot_q5_k_q8_k_raw(row_ptr, input_ptr, nb);
-            }
+        for i in 0..out_features {
+            let row_ptr = weight_ptr.add(i * row_stride);
+            output[i] = vec_dot_q5_k_q8_k_raw(row_ptr, input_ptr, nb);
         }
         return;
     }
-
-    let n_chunks = (out_features + chunk_size - 1) / chunk_size;
 
     #[repr(C)]
     struct GemvWork {
@@ -224,16 +172,6 @@ pub unsafe fn gemv_q5_k_transposed(
 
         for i in block_start..block_end {
             let row_ptr = work.weight_ptr.add(i * work.row_stride);
-
-            if i + 8 < work.out_features {
-                #[cfg(target_arch = "aarch64")]
-                std::arch::asm!(
-                    "prfm pldl1keep, [{0}]",
-                    in(reg) work.weight_ptr.add((i + 8) * work.row_stride),
-                    options(nomem, preserves_flags)
-                );
-            }
-
             *work.output_ptr.add(i) =
                 vec_dot_q5_k_q8_k_raw(row_ptr, work.input_ptr, work.nb);
         }
@@ -265,7 +203,7 @@ pub unsafe fn gemv_q6_k_transposed(
     output: &mut [f32],
     out_features: usize,
     in_features: usize,
-    max_threads: usize,
+    n_threads: usize,
 ) {
     let nb = in_features / QK_K;
     let row_stride = if weight_stride > 0 {
@@ -274,40 +212,21 @@ pub unsafe fn gemv_q6_k_transposed(
         nb * std::mem::size_of::<BlockQ6_K>()
     };
 
-    // Auto-compute thread allocation (llama.cpp style)
-    let (n_threads, chunk_size, _) =
-        crate::backend::thread_pool::gemv_thread_strategy(
-            out_features,
-            1,
-            max_threads,
-        );
+    // Simple thread allocation (fe3f099 style): use all threads if enough work
+    let chunk_size = BLOCK_ROWS;
+    let n_chunks = (out_features + chunk_size - 1) / chunk_size;
+    let use_parallel = n_threads > 1 && out_features >= BLOCK_ROWS * 2;
 
-    if n_threads <= 1 {
+    if !use_parallel {
         let weight_ptr = weight_data.as_ptr();
         let input_ptr = input.as_ptr() as *const u8;
 
-        for block_start in (0..out_features).step_by(chunk_size) {
-            let block_end = (block_start + chunk_size).min(out_features);
-
-            for i in block_start..block_end {
-                let row_ptr = weight_ptr.add(i * row_stride);
-
-                if i + 8 < out_features {
-                    #[cfg(target_arch = "aarch64")]
-                    std::arch::asm!(
-                        "prfm pldl1keep, [{0}]",
-                        in(reg) weight_ptr.add((i + 8) * row_stride),
-                        options(nomem, preserves_flags)
-                    );
-                }
-
-                output[i] = vec_dot_q6_k_q8_k_raw(row_ptr, input_ptr, nb);
-            }
+        for i in 0..out_features {
+            let row_ptr = weight_ptr.add(i * row_stride);
+            output[i] = vec_dot_q6_k_q8_k_raw(row_ptr, input_ptr, nb);
         }
         return;
     }
-
-    let n_chunks = (out_features + chunk_size - 1) / chunk_size;
 
     #[repr(C)]
     struct GemvWork {
@@ -327,16 +246,6 @@ pub unsafe fn gemv_q6_k_transposed(
 
         for i in block_start..block_end {
             let row_ptr = work.weight_ptr.add(i * work.row_stride);
-
-            if i + 8 < work.out_features {
-                #[cfg(target_arch = "aarch64")]
-                std::arch::asm!(
-                    "prfm pldl1keep, [{0}]",
-                    in(reg) work.weight_ptr.add((i + 8) * work.row_stride),
-                    options(nomem, preserves_flags)
-                );
-            }
-
             *work.output_ptr.add(i) =
                 vec_dot_q6_k_q8_k_raw(row_ptr, work.input_ptr, work.nb);
         }
