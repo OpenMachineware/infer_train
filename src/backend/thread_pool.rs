@@ -228,15 +228,19 @@ impl ThreadPool {
                             unsafe { work_fn(chunk, tid, work_data) };
                         }
                     } else {
-                        // Work stealing
-                        loop {
-                            let chunk =
-                                s.counter.fetch_add(1, Ordering::Relaxed)
-                                    as usize;
-                            if chunk >= n_chunks {
+                        // Work stealing (llama.cpp style)
+                        // Each thread starts from its own chunk to reduce initial contention
+                        let mut current_chunk = tid; // Start from own thread ID
+                        while current_chunk < n_chunks {
+                            unsafe { work_fn(current_chunk, tid, work_data) };
+                            // After processing initial chunk, do work stealing
+                            if max_active >= n_chunks {
+                                // No need for work stealing if threads >= chunks
                                 break;
                             }
-                            unsafe { work_fn(chunk, tid, work_data) };
+                            current_chunk =
+                                s.counter.fetch_add(1, Ordering::Relaxed)
+                                    as usize;
                         }
                     }
 
@@ -261,7 +265,14 @@ impl ThreadPool {
         work_fn: unsafe fn(usize, usize, *const u8),
         work_data: *const u8,
     ) {
-        if n_chunks == 0 || self.n_threads <= 1 {
+        // Early exit for empty work
+        if n_chunks == 0 {
+            return;
+        }
+
+        // Single-thread fast path: if max_threads <= 1, execute directly
+        // This avoids waking all worker threads when only main thread is needed
+        if max_threads <= 1 || self.n_threads <= 1 {
             for chunk in 0..n_chunks {
                 unsafe { work_fn(chunk, 0, work_data) };
             }
@@ -269,7 +280,7 @@ impl ThreadPool {
         }
 
         // Clamp max_threads to pool size
-        let max_threads = max_threads.min(self.n_threads).max(1);
+        let max_threads = max_threads.min(self.n_threads);
 
         // Get current generation
         let cur_gen = self.state.generation.load(Ordering::Relaxed);
@@ -281,7 +292,9 @@ impl ThreadPool {
 
         // Store work parameters BEFORE updating generation (release semantics)
         // This ensures workers see the parameters when they see the new generation
-        self.state.counter.store(0, Ordering::Relaxed);
+        // Initialize counter to max_threads so work stealing starts from there
+        // (each thread first processes chunk=tid, then steals from counter)
+        self.state.counter.store(max_threads as i32, Ordering::Relaxed);
         self.state.max_active.store(max_threads as i32, Ordering::Relaxed);
         self.state.n_chunks.store(n_chunks, Ordering::Relaxed);
         self.state.work_fn.store(work_fn as usize, Ordering::Relaxed);
@@ -299,6 +312,8 @@ impl ThreadPool {
         self.state.wait_cvar.notify_all();
 
         // Main thread works too (tid = 0) if max_threads >= 1
+        // llama.cpp optimization: each thread starts from its own chunk to reduce
+        // initial cache contention
         if max_threads >= 1 {
             if use_fixed {
                 // Fixed distribution for main thread
@@ -309,15 +324,19 @@ impl ThreadPool {
                     unsafe { work_fn(chunk, 0, work_data) };
                 }
             } else {
-                // Work stealing for main thread
-                loop {
-                    let chunk =
-                        self.state.counter.fetch_add(1, Ordering::Relaxed)
-                            as usize;
-                    if chunk >= n_chunks {
+                // Work stealing for main thread (starts from chunk 0)
+                // Main thread starts from chunk 0, workers start from their tid
+                let mut current_chunk = 0usize; // Main thread starts at chunk 0
+                while current_chunk < n_chunks {
+                    unsafe { work_fn(current_chunk, 0, work_data) };
+                    // After processing initial chunk, do work stealing
+                    if max_threads >= n_chunks {
+                        // No need for work stealing if threads >= chunks
                         break;
                     }
-                    unsafe { work_fn(chunk, 0, work_data) };
+                    current_chunk =
+                        self.state.counter.fetch_add(1, Ordering::Relaxed)
+                            as usize;
                 }
             }
         }
