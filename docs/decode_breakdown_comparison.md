@@ -1,71 +1,75 @@
 # Decode Performance Breakdown Comparison
 
-## Our Implementation (Qwen3-0.6B, 8 threads)
+## Our Implementation (Qwen1.5-1.5B-Q5_K, 16 threads)
 
-**Decode throughput: 47.7 t/s (20.97 ms/token)**
+**Decode throughput: 16.2 t/s (61.59 ms/token)**
 
-### Per-Layer Breakdown (average per layer)
+### Per-Layer Breakdown (average per layer per token)
 
 | Operation | Time (us) | % of layer |
 |-----------|-----------|------------|
-| GEMV Q    | 1730      | 15.9%      |
-| GEMV K    | 1111      | 10.2%      |
-| GEMV V    | 943       | 8.7%       |
-| GEMV O    | 1457      | 13.4%      |
-| GEMV Gate | 1436      | 13.2%      |
-| GEMV Up   | 1410      | 13.0%      |
-| GEMV Down | 1875      | 17.2%      |
-| **Total GEMV** | **9962** | **91.6%** |
-| Other     | 919       | 8.4%       |
-| **Total per layer** | **10881** | **100%** |
+| GEMV Q/K/V | 683 | 32.9% |
+| GEMV O | 168 | 8.1% |
+| GEMV Gate/Up/Down | 1152 | 55.4% |
+| **Total GEMV** | **2003** | **96.3%** |
+| Other | 76 | 3.7% |
+| **Total per layer** | **2079** | **100%** |
 
 ### Memory Bandwidth
 
-- Weight bytes per token: 190.8 MB
-- Achieved bandwidth: **0.6 GB/s**
-- Utilization: **0.1%** of 400 GB/s theoretical
+- Weight bytes per token: 710.1 MB
+- Time per token: 61.59 ms
+- Achieved GEMV bandwidth: **12.7 GB/s**
+- Total decode bandwidth: **11.5 GB/s**
+- Utilization: **2.9%** of 400 GB/s theoretical
 
-## llama.cpp (Qwen3-0.6B, 8 threads)
+## llama.cpp Target
 
-**Decode throughput: 163.3 t/s (6.12 ms/token)**
+**Expected decode throughput: ~50 t/s for 1.5B model**
 
-### Estimated per-layer breakdown
+### Estimated bandwidth
 
-Based on llama.cpp achieving 163.3 t/s:
-- Total time per token: ~6.12 ms
-- Per layer time: ~219 us (6.12 ms / 28 layers)
+- Target bandwidth: ~31 GB/s (8% of theoretical)
 
-**If GEMV is 91.6% of time:**
-- GEMV time per layer: ~200 us
-
-### Comparison
+## Comparison
 
 | Metric | Ours | llama.cpp | Ratio |
 |--------|------|-----------|-------|
-| Decode throughput | 47.7 t/s | 163.3 t/s | 3.4x slower |
-| Time per token | 20.97 ms | 6.12 ms | 3.4x slower |
-| GEMV per layer | 9962 us | ~200 us | **50x slower** |
-| Memory bandwidth | 0.6 GB/s | ~31 GB/s | 52x lower |
+| Decode throughput | 16.2 t/s | ~50 t/s | 3x slower |
+| Time per token | 61.59 ms | ~20 ms | 3x slower |
+| GEMV bandwidth | 12.7 GB/s | ~31 GB/s | **2.4x lower** |
+| Memory utilization | 2.9% | ~8% | 2.8x lower |
 
-## Key Insight
+## Analysis
 
-**Our GEMV is 50x slower per layer than llama.cpp!**
+### GEMV Performance by Size
 
-This is not a matter of GEMV kernel performance (our vec_dot is within 8% of llama.cpp).
-The issue is how the GEMV is being used.
+From our isolated GEMV tests:
 
-## llama.cpp's Approach (from memory)
+| Matrix Size | n_threads=1 | n_threads=16 |
+|-------------|-------------|--------------|
+| 1536x1536 (attn) | 10.7 GB/s | 6.6 GB/s |
+| 1536x8960 (ffn) | 11.5 GB/s | 103.6 GB/s |
+| 4096x4096 (7B attn) | 12.7 GB/s | 108.3 GB/s |
+| 4096x22016 (7B ffn) | 18.1 GB/s | 100.2 GB/s |
 
-llama.cpp uses K-extent optimization for decode (n_src1 <= 16):
-- Loads weight chunks into L1 cache
-- Computes multiple output rows from each weight load
-- Maximizes cache reuse
+**Key finding**: Large matrices achieve 100+ GB/s, but small matrices (1.5B attention) only achieve 6-10 GB/s.
 
-Our current approach:
-- Processes each output row independently
-- Weights are reloaded for each row
-- Poor cache utilization
+### Why the Gap?
 
-## Next Step
+1. **Small matrix problem**: 1.5B attention (1536x1536) is too small for effective multi-threading
+2. **No K-extent optimization**: We process row-by-row without cache reuse
+3. **Thread pool overhead**: For small matrices, synchronization overhead dominates
 
-Study llama.cpp's K-extent implementation and integrate it into our GEMV.
+### llama.cpp's Approach
+
+llama.cpp uses K-extent optimization for narrow path (nrows <= 16):
+- **K-extent calculation**: `31KB / (16 + rows)` elements
+- **Cache reuse**: Load weight chunks into L1, compute multiple rows
+- **Tiled processing**: Process K dimension in 256-element chunks
+
+### Next Steps
+
+1. Implement K-extent optimization following llama.cpp's approach
+2. Optimize thread pool for small GEMVs
+3. Consider batching multiple small GEMVs (Q/K/V) together
