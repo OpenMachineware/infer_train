@@ -1447,22 +1447,100 @@ impl ForwardExecutor {
         self.time_op("ffn_quant", t_ffn_quant.elapsed().as_micros() as u64);
         let ffn_quant_format = self.quant_buf_batch.active;
 
-        // Batch Gate/Up projections
+        // Batch Gate/Up projections - parallel execution
         let t_gate_up = std::time::Instant::now();
-        self.linear_quantized_batch(
-            ffn_quant_format,
-            hidden_size,
-            n_tokens,
-            &weights.ffn_gate,
-            gate,
-        )?;
-        self.linear_quantized_batch(
-            ffn_quant_format,
-            hidden_size,
-            n_tokens,
-            &weights.ffn_up,
-            up,
-        )?;
+
+        // Extract weight data before parallel execution
+        let gate_tensor = self.model.get_tensor_meta(&weights.ffn_gate);
+        let up_tensor = self.model.get_tensor_meta(&weights.ffn_up);
+        let gate_weight = self.model.get_tensor(&weights.ffn_gate);
+        let up_weight = self.model.get_tensor(&weights.ffn_up);
+
+        // Parallel execution when we have enough threads and valid weights
+        let n_threads_gate = (self.n_threads_batch + 1) / 2;
+        let n_threads_up = self.n_threads_batch - n_threads_gate;
+        let parallel_ok = gate_tensor.is_some()
+            && up_tensor.is_some()
+            && gate_weight.is_some()
+            && up_weight.is_some()
+            && n_threads_up > 0;
+
+        if parallel_ok {
+            let gate_tensor = gate_tensor.unwrap();
+            let up_tensor = up_tensor.unwrap();
+            let gate_weight = gate_weight.unwrap();
+            let up_weight = up_weight.unwrap();
+            let gate_stride =
+                gate_tensor.strides.get(1).copied().unwrap_or(0) as usize;
+            let up_stride =
+                up_tensor.strides.get(1).copied().unwrap_or(0) as usize;
+            let quant_type = gate_tensor.quant_type;
+            let intermediate_size = gate.len() / n_tokens;
+
+            match (ffn_quant_format, quant_type) {
+                (QuantFormat::Q8_K, crate::types::QuantType::Q5_K) => {
+                    // Use parallel_fixed_raw to avoid global pool contention
+                    let q8_k_input = &self.quant_buf_batch.q8_k;
+                    std::thread::scope(|s| {
+                        s.spawn(|| {
+                            let _ = crate::backend::arm::gemm::mul_mat_q5_k_parallel_safe(
+                                gate_weight,
+                                gate_stride,
+                                q8_k_input,
+                                gate,
+                                intermediate_size,
+                                hidden_size,
+                                n_tokens,
+                                n_threads_gate,
+                            );
+                        });
+                        let _ = crate::backend::arm::gemm::mul_mat_q5_k_parallel_safe(
+                            up_weight,
+                            up_stride,
+                            q8_k_input,
+                            up,
+                            intermediate_size,
+                            hidden_size,
+                            n_tokens,
+                            n_threads_up,
+                        );
+                    });
+                }
+                _ => {
+                    // Fallback to sequential for other quant types
+                    self.linear_quantized_batch(
+                        ffn_quant_format,
+                        hidden_size,
+                        n_tokens,
+                        &weights.ffn_gate,
+                        gate,
+                    )?;
+                    self.linear_quantized_batch(
+                        ffn_quant_format,
+                        hidden_size,
+                        n_tokens,
+                        &weights.ffn_up,
+                        up,
+                    )?;
+                }
+            }
+        } else {
+            // Fallback to sequential
+            self.linear_quantized_batch(
+                ffn_quant_format,
+                hidden_size,
+                n_tokens,
+                &weights.ffn_gate,
+                gate,
+            )?;
+            self.linear_quantized_batch(
+                ffn_quant_format,
+                hidden_size,
+                n_tokens,
+                &weights.ffn_up,
+                up,
+            )?;
+        }
         self.time_op("gate_up_proj", t_gate_up.elapsed().as_micros() as u64);
 
         // Batch SwiGLU

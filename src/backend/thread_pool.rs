@@ -437,6 +437,42 @@ where
     });
 }
 
+/// Fixed distribution parallel with raw function pointer
+/// Uses std::thread::scope to create threads on demand, avoiding global pool contention
+pub unsafe fn parallel_fixed_raw(
+    n_chunks: usize,
+    n_threads: usize,
+    work_fn: unsafe fn(usize, usize, usize, usize),
+    work_data: usize,
+) {
+    if n_chunks == 0 {
+        return;
+    }
+    let n_threads =
+        if n_threads == 0 { num_cpus() } else { n_threads.min(num_cpus()) };
+    if n_threads <= 1 {
+        for chunk in 0..n_chunks {
+            unsafe { work_fn(chunk, chunk + 1, 0, work_data) };
+        }
+        return;
+    }
+
+    let chunk_size = (n_chunks + n_threads - 1) / n_threads;
+    std::thread::scope(|s| {
+        for tid in 0..n_threads {
+            let start = tid * chunk_size;
+            let end = (start + chunk_size).min(n_chunks);
+            if start < n_chunks {
+                s.spawn(move || {
+                    for chunk in start..end {
+                        unsafe { work_fn(chunk, chunk + 1, tid, work_data) };
+                    }
+                });
+            }
+        }
+    });
+}
+
 /// Spin barrier
 #[repr(C, align(64))]
 pub struct SpinBarrier {

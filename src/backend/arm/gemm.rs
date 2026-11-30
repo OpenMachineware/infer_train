@@ -1150,3 +1150,136 @@ pub fn mul_mat_q4_0(
 
     Ok(())
 }
+
+/// Parallel-safe GEMM for Q5_K using parallel_fixed_raw
+/// Can be called concurrently from multiple threads without global pool contention
+pub fn mul_mat_q5_k_parallel_safe(
+    weight_data: &[u8],
+    weight_stride: usize,
+    input: &[BlockQ8_K],
+    output: &mut [f32],
+    out_features: usize,
+    in_features: usize,
+    n_tokens: usize,
+    n_threads: usize,
+) -> Result<(), String> {
+    let nb = in_features / QK_K;
+    let row_stride = if weight_stride > 0 {
+        weight_stride
+    } else {
+        nb * std::mem::size_of::<BlockQ5_K>()
+    };
+
+    if n_threads <= 1 {
+        // Single-threaded path
+        let weight_ptr = weight_data.as_ptr();
+        let input_ptr = input.as_ptr();
+        for row_idx in 0..out_features {
+            let row_blocks: &[BlockQ5_K] = unsafe {
+                std::slice::from_raw_parts(
+                    weight_ptr.add(row_idx * row_stride) as *const BlockQ5_K,
+                    nb,
+                )
+            };
+            for token_idx in 0..n_tokens {
+                let input_slice = unsafe {
+                    std::slice::from_raw_parts(
+                        input_ptr.add(token_idx * nb),
+                        nb,
+                    )
+                };
+                output[token_idx * out_features + row_idx] =
+                    vec_dot_q5_k_q8_k(row_blocks, input_slice);
+            }
+        }
+        return Ok(());
+    }
+
+    // 2D chunk processing
+    let mut chunk_size = 256usize;
+    let mut nchunk0 = (out_features + chunk_size - 1) / chunk_size;
+    let mut nchunk1 = (n_tokens + chunk_size - 1) / chunk_size;
+    while nchunk0 * nchunk1 < n_threads * 4 && chunk_size > 16 {
+        chunk_size /= 2;
+        nchunk0 = (out_features + chunk_size - 1) / chunk_size;
+        nchunk1 = (n_tokens + chunk_size - 1) / chunk_size;
+    }
+
+    let n_chunks = nchunk0 * nchunk1;
+
+    #[repr(C)]
+    struct ChunkWork {
+        output_ptr: usize,
+        weight_ptr: usize,
+        input_ptr: usize,
+        out_features: usize,
+        n_tokens: usize,
+        nb: usize,
+        row_stride: usize,
+        chunk_size: usize,
+        nchunk0: usize,
+    }
+
+    let work = ChunkWork {
+        output_ptr: output.as_mut_ptr() as usize,
+        weight_ptr: weight_data.as_ptr() as usize,
+        input_ptr: input.as_ptr() as usize,
+        out_features,
+        n_tokens,
+        nb,
+        row_stride,
+        chunk_size,
+        nchunk0,
+    };
+
+    // Work function for parallel_fixed_raw
+    unsafe fn chunk_work_fn_fixed(
+        chunk_start: usize,
+        chunk_end: usize,
+        _tid: usize,
+        data: usize,
+    ) {
+        let work = &*(data as *const ChunkWork);
+        let output_ptr = work.output_ptr as *mut f32;
+        let weight_ptr = work.weight_ptr as *const u8;
+        let input_ptr = work.input_ptr as *const BlockQ8_K;
+        let chunk_size = work.chunk_size;
+        let nchunk0 = work.nchunk0;
+
+        for chunk_idx in chunk_start..chunk_end {
+            let ichunk0 = chunk_idx / nchunk0;
+            let ichunk1 = chunk_idx % nchunk0;
+
+            let row_start = ichunk0 * chunk_size;
+            let row_end = (row_start + chunk_size).min(work.out_features);
+            let token_start = ichunk1 * chunk_size;
+            let token_end = (token_start + chunk_size).min(work.n_tokens);
+
+            for row in row_start..row_end {
+                let row_blocks: &[BlockQ5_K] = std::slice::from_raw_parts(
+                    weight_ptr.add(row * work.row_stride) as *const BlockQ5_K,
+                    work.nb,
+                );
+                for t in token_start..token_end {
+                    let input_slice = std::slice::from_raw_parts(
+                        input_ptr.add(t * work.nb),
+                        work.nb,
+                    );
+                    *output_ptr.add(t * work.out_features + row) =
+                        vec_dot_q5_k_q8_k(row_blocks, input_slice);
+                }
+            }
+        }
+    }
+
+    unsafe {
+        crate::backend::thread_pool::parallel_fixed_raw(
+            n_chunks,
+            n_threads,
+            chunk_work_fn_fixed,
+            &work as *const _ as usize,
+        );
+    }
+
+    Ok(())
+}
