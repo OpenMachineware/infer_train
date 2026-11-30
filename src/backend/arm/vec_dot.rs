@@ -1548,6 +1548,66 @@ pub fn vec_dot_iq4_xs_q8_k(x: &[BlockIQ4XS], y: &[BlockQ8_K]) -> f32 {
     unsafe { vec_dot_iq4_xs_q8_k_neon(x, y) }
 }
 
+/// Raw pointer interface for GEMV (zero-overhead, like llama.cpp)
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,dotprod")]
+pub unsafe fn vec_dot_iq4_xs_q8_k_raw(
+    x_ptr: *const u8,
+    y_ptr: *const u8,
+    nb: usize,
+) -> f32 {
+    let x = x_ptr as *const BlockIQ4XS;
+    let y = y_ptr as *const BlockQ8_K;
+
+    let m4b = vdupq_n_u8(0x0F);
+    let vzero = vdupq_n_s32(0);
+    let values = vld1q_s8(KVALUES_IQ4NL_I8.as_ptr());
+
+    let mut sum = 0.0f32;
+
+    for ibl in 0..nb {
+        let block_x = x.add(ibl);
+        let block_y = y.add(ibl);
+        let q4 = (*block_x).qs.as_ptr();
+        let q8 = (*block_y).qs.as_ptr();
+        let mut h = (*block_x).scales_h;
+
+        let mut sumi1 = 0i64;
+        let mut sumi2 = 0i64;
+
+        for ib in 0..(QK_K / 64) {
+            let q4bits = vld1q_u8_x2(q4.add(ib * 32));
+            let q8bytes = vld1q_s8_x4(q8.add(ib * 64));
+
+            let q4b_0 = vqtbl1q_s8(values, vandq_u8(q4bits.0, m4b));
+            let q4b_1 = vqtbl1q_s8(values, vshrq_n_u8(q4bits.0, 4));
+            let q4b_2 = vqtbl1q_s8(values, vandq_u8(q4bits.1, m4b));
+            let q4b_3 = vqtbl1q_s8(values, vshrq_n_u8(q4bits.1, 4));
+
+            let prod_1 =
+                vdotq_s32(vdotq_s32(vzero, q4b_0, q8bytes.0), q4b_1, q8bytes.1);
+            let prod_2 =
+                vdotq_s32(vdotq_s32(vzero, q4b_2, q8bytes.2), q4b_3, q8bytes.3);
+
+            let ls1 = ((*(*block_x).scales_l.get_unchecked(ib) as i32) & 0x0F
+                | (((h as i32) << 4) & 0x30))
+                - 32;
+            let ls2 = ((*(*block_x).scales_l.get_unchecked(ib) as i32) >> 4
+                | (((h as i32) << 2) & 0x30))
+                - 32;
+            h >>= 4;
+
+            sumi1 += (vaddvq_s32(prod_1) as i64) * (ls1 as i64);
+            sumi2 += (vaddvq_s32(prod_2) as i64) * (ls2 as i64);
+        }
+
+        sum +=
+            fp16_to_fp32((*block_x).d) * (*block_y).d * (sumi1 + sumi2) as f32;
+    }
+
+    sum
+}
+
 #[cfg(not(target_arch = "aarch64"))]
 pub fn vec_dot_q4_k_q8_k(x: &[BlockQ4_K], y: &[BlockQ8_K]) -> f32 {
     unimplemented!("Q4_K vec_dot only supported on aarch64 with NEON")

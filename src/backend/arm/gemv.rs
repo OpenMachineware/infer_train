@@ -10,8 +10,8 @@ use crate::types::{
 };
 
 use super::vec_dot::{
-    vec_dot_iq4_xs_q8_k, vec_dot_q4_0_q8_0, vec_dot_q4_k_q8_k_raw,
-    vec_dot_q5_k_q8_k_raw, vec_dot_q6_k_q8_k_raw,
+    vec_dot_iq4_xs_q8_k, vec_dot_iq4_xs_q8_k_raw, vec_dot_q4_0_q8_0,
+    vec_dot_q4_k_q8_k_raw, vec_dot_q5_k_q8_k_raw, vec_dot_q6_k_q8_k_raw,
 };
 
 pub const QK4_0: usize = 32;
@@ -398,6 +398,7 @@ fn get_vec_dot_fn(quant_type: crate::types::QuantType) -> Option<VecDotFn> {
         crate::types::QuantType::Q4_K => Some(vec_dot_q4_k_q8_k_raw),
         crate::types::QuantType::Q5_K => Some(vec_dot_q5_k_q8_k_raw),
         crate::types::QuantType::Q6_K => Some(vec_dot_q6_k_q8_k_raw),
+        crate::types::QuantType::IQ4_XS => Some(vec_dot_iq4_xs_q8_k_raw),
         _ => None,
     }
 }
