@@ -194,6 +194,8 @@ pub struct ForwardExecutor {
     timing: RefCell<Option<TimingStats>>,
     /// Graph executor for batch GEMV (reduces sync overhead)
     gemv_graph: crate::inference::decode_graph::GemvGraph,
+    /// Reusable GraphExecutor for barrier-synchronized GEMV (avoids per-call allocation)
+    graph_executor: crate::backend::thread_pool::GraphExecutor,
     /// Pre-allocated quantization buffer for attention output (output projection)
     attn_output_q8k: Vec<BlockQ8_K>,
     /// Pre-allocated quantization buffer for gate (down projection)
@@ -343,6 +345,9 @@ impl ForwardExecutor {
             debug_states: Vec::new(),
             timing: RefCell::new(None),
             gemv_graph: crate::inference::decode_graph::GemvGraph::new(
+                n_threads,
+            ),
+            graph_executor: crate::backend::thread_pool::GraphExecutor::new(
                 n_threads,
             ),
             attn_output_q8k,
@@ -1926,16 +1931,14 @@ impl ForwardExecutor {
         }
 
         // Convert to GraphOps and execute with barrier synchronization
-        // Uses global thread pool for low overhead
+        // Reuse graph_executor to avoid per-call allocation
         let graph_ops: Vec<crate::backend::thread_pool::GraphOp> = gemv_ops
             .iter()
             .map(crate::backend::arm::gemv::gemv_to_graph_op)
             .collect();
 
-        // Use GraphExecutor for barrier-synchronized execution
-        let executor =
-            crate::backend::thread_pool::GraphExecutor::new(self.n_threads);
-        unsafe { executor.execute(&graph_ops) };
+        // Use pre-allocated GraphExecutor for barrier-synchronized execution
+        unsafe { self.graph_executor.execute(&graph_ops) };
 
         Ok(())
     }
