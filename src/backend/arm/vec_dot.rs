@@ -660,27 +660,79 @@ pub fn vec_dot_q4_0_q8_0(x: &[BlockQ4_0], y: &[BlockQ8_0]) -> f32 {
     unsafe { vec_dot_q4_0_q8_0_neon(x, y) }
 }
 
-/// Q8_0 x Q8_0 batch vector dot product (NEON optimized)
+/// Q8_0 x Q8_0 batch vector dot product (NEON DOT optimized)
 #[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "neon")]
+#[target_feature(enable = "neon,dotprod")]
 pub unsafe fn vec_dot_q8_0_neon(x: &[BlockQ8_0], y: &[BlockQ8_0]) -> f32 {
     let nb = x.len();
     assert_eq!(nb, y.len());
 
-    let mut sum = 0.0f32;
-    for i in 0..nb {
+    let vzero = vdupq_n_s32(0);
+    let mut sumv0 = vdupq_n_f32(0.0f32);
+    let mut sumv1 = vdupq_n_f32(0.0f32);
+
+    let mut i = 0;
+    // Process 2 blocks at a time for better throughput
+    while i + 1 < nb {
+        let x0 = x.get_unchecked(i);
+        let x1 = x.get_unchecked(i + 1);
+        let y0 = y.get_unchecked(i);
+        let y1 = y.get_unchecked(i + 1);
+
+        // Load x values (32 int8 per block, split into 2 vectors of 16)
+        let x0_0 = vld1q_s8(x0.qs.as_ptr());
+        let x0_1 = vld1q_s8(x0.qs.as_ptr().add(16));
+        let x1_0 = vld1q_s8(x1.qs.as_ptr());
+        let x1_1 = vld1q_s8(x1.qs.as_ptr().add(16));
+
+        // Load y values
+        let y0_0 = vld1q_s8(y0.qs.as_ptr());
+        let y0_1 = vld1q_s8(y0.qs.as_ptr().add(16));
+        let y1_0 = vld1q_s8(y1.qs.as_ptr());
+        let y1_1 = vld1q_s8(y1.qs.as_ptr().add(16));
+
+        // Compute dot products using vdotq_s32
+        let dot0 = vaddq_s32(
+            vdotq_s32(vzero, x0_0, y0_0),
+            vdotq_s32(vzero, x0_1, y0_1),
+        );
+        let dot1 = vaddq_s32(
+            vdotq_s32(vzero, x1_0, y1_0),
+            vdotq_s32(vzero, x1_1, y1_1),
+        );
+
+        // Scale and accumulate
+        let scale0 = fp16_to_fp32(x0.d) * fp16_to_fp32(y0.d);
+        let scale1 = fp16_to_fp32(x1.d) * fp16_to_fp32(y1.d);
+
+        sumv0 = vmlaq_n_f32(sumv0, vcvtq_f32_s32(dot0), scale0);
+        sumv1 = vmlaq_n_f32(sumv1, vcvtq_f32_s32(dot1), scale1);
+
+        i += 2;
+    }
+
+    let mut sum = vaddvq_f32(sumv0) + vaddvq_f32(sumv1);
+
+    // Handle remaining blocks
+    while i < nb {
         let x_i = x.get_unchecked(i);
         let y_i = y.get_unchecked(i);
 
         let dx = fp16_to_fp32(x_i.d);
         let dy = fp16_to_fp32(y_i.d);
 
-        let mut dot = 0i32;
-        for j in 0..32 {
-            dot += (x_i.qs[j] as i32) * (y_i.qs[j] as i32);
-        }
-        sum += (dot as f32) * dx * dy;
+        let x_0 = vld1q_s8(x_i.qs.as_ptr());
+        let x_1 = vld1q_s8(x_i.qs.as_ptr().add(16));
+        let y_0 = vld1q_s8(y_i.qs.as_ptr());
+        let y_1 = vld1q_s8(y_i.qs.as_ptr().add(16));
+
+        let dot =
+            vaddq_s32(vdotq_s32(vzero, x_0, y_0), vdotq_s32(vzero, x_1, y_1));
+
+        sum += (vaddvq_s32(dot) as f32) * dx * dy;
+        i += 1;
     }
+
     sum
 }
 
