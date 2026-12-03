@@ -736,6 +736,90 @@ pub unsafe fn vec_dot_q8_0_neon(x: &[BlockQ8_0], y: &[BlockQ8_0]) -> f32 {
     sum
 }
 
+/// Batch Q·K scores: compute vec_dot for multiple K rows against single Q
+/// Returns scores[i] = dot(q, k_rows[i]) * scale for i in 0..n_kv
+/// This reduces function call overhead for flash attention
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,dotprod")]
+pub unsafe fn vec_dot_q8_0_batch_k(
+    q: &[BlockQ8_0],
+    k_rows: &[BlockQ8_0],
+    scores: &mut [f32],
+    nb_per_row: usize,
+    n_kv: usize,
+    scale: f32,
+) {
+    let vzero = vdupq_n_s32(0);
+
+    for i_kv in 0..n_kv {
+        let k_row =
+            k_rows.get_unchecked(i_kv * nb_per_row..(i_kv + 1) * nb_per_row);
+
+        // Inline vec_dot computation
+        let mut sum = 0.0f32;
+        let mut j = 0;
+
+        // Process 2 blocks at a time
+        while j + 1 < nb_per_row {
+            let x0 = q.get_unchecked(j);
+            let x1 = q.get_unchecked(j + 1);
+            let y0 = k_row.get_unchecked(j);
+            let y1 = k_row.get_unchecked(j + 1);
+
+            let x0_0 = vld1q_s8(x0.qs.as_ptr());
+            let x0_1 = vld1q_s8(x0.qs.as_ptr().add(16));
+            let x1_0 = vld1q_s8(x1.qs.as_ptr());
+            let x1_1 = vld1q_s8(x1.qs.as_ptr().add(16));
+
+            let y0_0 = vld1q_s8(y0.qs.as_ptr());
+            let y0_1 = vld1q_s8(y0.qs.as_ptr().add(16));
+            let y1_0 = vld1q_s8(y1.qs.as_ptr());
+            let y1_1 = vld1q_s8(y1.qs.as_ptr().add(16));
+
+            let dot0 = vaddq_s32(
+                vdotq_s32(vzero, x0_0, y0_0),
+                vdotq_s32(vzero, x0_1, y0_1),
+            );
+            let dot1 = vaddq_s32(
+                vdotq_s32(vzero, x1_0, y1_0),
+                vdotq_s32(vzero, x1_1, y1_1),
+            );
+
+            let scale0 = fp16_to_fp32(x0.d) * fp16_to_fp32(y0.d);
+            let scale1 = fp16_to_fp32(x1.d) * fp16_to_fp32(y1.d);
+
+            sum += (vaddvq_s32(dot0) as f32) * scale0;
+            sum += (vaddvq_s32(dot1) as f32) * scale1;
+
+            j += 2;
+        }
+
+        // Handle remaining blocks
+        while j < nb_per_row {
+            let x_j = q.get_unchecked(j);
+            let y_j = k_row.get_unchecked(j);
+
+            let dx = fp16_to_fp32(x_j.d);
+            let dy = fp16_to_fp32(y_j.d);
+
+            let x_0 = vld1q_s8(x_j.qs.as_ptr());
+            let x_1 = vld1q_s8(x_j.qs.as_ptr().add(16));
+            let y_0 = vld1q_s8(y_j.qs.as_ptr());
+            let y_1 = vld1q_s8(y_j.qs.as_ptr().add(16));
+
+            let dot = vaddq_s32(
+                vdotq_s32(vzero, x_0, y_0),
+                vdotq_s32(vzero, x_1, y_1),
+            );
+
+            sum += (vaddvq_s32(dot) as f32) * dx * dy;
+            j += 1;
+        }
+
+        *scores.get_unchecked_mut(i_kv) = sum * scale;
+    }
+}
+
 #[cfg(target_arch = "aarch64")]
 pub fn vec_dot_q8_0(x: &[BlockQ8_0], y: &[BlockQ8_0]) -> f32 {
     unsafe { vec_dot_q8_0_neon(x, y) }

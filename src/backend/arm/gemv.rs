@@ -2,7 +2,7 @@
 // Copyright 2026 Jia Liu
 
 // GEMV (single-token matrix-vector multiplication) for decode path
-// with block-tiling for cache locality optimization
+// with K-extent optimization for L1 cache reuse (llama.cpp style)
 
 use crate::types::{
     BlockIQ4XS, BlockQ4_0, BlockQ4_K, BlockQ5_K, BlockQ6_K, BlockQ8_0,
@@ -20,6 +20,14 @@ pub const QK4_0: usize = 32;
 // Use 64 for decode to reduce atomic operation overhead
 // llama.cpp uses chunk_size=64 when nr1==1 (decode mode)
 const BLOCK_ROWS: usize = 64;
+
+// K-extent: how many K blocks to process at once for L1 cache reuse
+// llama.cpp: k_extent = L1_size / (16 + n_rows), aligned to 256
+// For quantized: we want to fit weight blocks + input blocks in L1
+// L1 = 128KB on M1 Pro, but use 31KB for safety (like llama.cpp)
+// 31KB / (size_of(BlockQ4_K) + size_of(BlockQ8_K)) ≈ 31KB / (144+256) ≈ 77 blocks
+// Use 64 blocks (16KB) to be safe and allow room for other data
+const K_EXTENT_BLOCKS: usize = 64; // 64 * 256 = 16384 elements per K chunk
 
 // Work stealing threshold: use fixed distribution when n_chunks < n_threads * 4
 // This matches llama.cpp's strategy in ggml-cpu.c:1468

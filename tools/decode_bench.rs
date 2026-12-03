@@ -38,9 +38,11 @@ fn main() {
 
     // Load model with tokenizer
     let gguf = GgufFile::load(&args.model).expect("Failed to load GGUF");
-    let meta = gguf.tokenizer_metadata().expect("Failed to get tokenizer metadata");
+    let meta =
+        gguf.tokenizer_metadata().expect("Failed to get tokenizer metadata");
     let tokenizer = create_tokenizer(meta).expect("Failed to create tokenizer");
-    let model = SimpleModel::load(&args.model, tokenizer).expect("Failed to load model");
+    let model = SimpleModel::load(&args.model, tokenizer)
+        .expect("Failed to load model");
 
     println!("Model config:");
     println!("  hidden_size: {}", model.config().hidden_size);
@@ -52,18 +54,16 @@ fn main() {
     println!();
 
     // Create executor with specified threads
-    let mut executor = ForwardExecutor::new_with_threads(
-        model,
-        args.threads,
-        args.threads,
-    );
+    let mut executor =
+        ForwardExecutor::new_with_threads(model, args.threads, args.threads);
 
     // Warmup: generate a few tokens
     let mut token = 0u32; // Start with token 0
     for _ in 0..10 {
         let logits = executor.forward(token).expect("Forward failed");
         // Find argmax for next token (dummy)
-        token = logits.iter()
+        token = logits
+            .iter()
             .enumerate()
             .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap())
             .map(|(i, _)| i as u32)
@@ -79,7 +79,8 @@ fn main() {
     for _ in 0..args.steps {
         let logits = executor.forward(token).expect("Forward failed");
         // Find argmax for next token
-        token = logits.iter()
+        token = logits
+            .iter()
             .enumerate()
             .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap())
             .map(|(i, _)| i as u32)
@@ -89,8 +90,14 @@ fn main() {
 
     println!("=== Results ===");
     println!("Total time: {:.2} ms", elapsed.as_secs_f64() * 1000.0);
-    println!("Time per token: {:.2} ms", elapsed.as_secs_f64() * 1000.0 / args.steps as f64);
-    println!("Tokens per second: {:.2}", args.steps as f64 / elapsed.as_secs_f64());
+    println!(
+        "Time per token: {:.2} ms",
+        elapsed.as_secs_f64() * 1000.0 / args.steps as f64
+    );
+    println!(
+        "Tokens per second: {:.2}",
+        args.steps as f64 / elapsed.as_secs_f64()
+    );
 }
 
 #[cfg(not(target_arch = "aarch64"))]

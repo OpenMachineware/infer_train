@@ -181,6 +181,18 @@ name = "iq4xs_test"
 path = "tools/iq4xs_test.rs"
 
 [[bin]]
+name = "gemm_compare"
+path = "tools/gemm_compare.rs"
+
+[[bin]]
+name = "down_proj_verify"
+path = "tools/down_proj_verify.rs"
+
+[[bin]]
+name = "down_proj_512"
+path = "tools/down_proj_512.rs"
+
+[[bin]]
 name = "perf_compare_simple"
 path = "tools/perf_compare_simple.rs"
 
@@ -211,3 +223,110 @@ path = "tools/vecdot_compare.rs"
 [[bin]]
 name = "check_ffn"
 path = "tools/check_ffn.rs"
+
+[[bin]]
+name = "down_proj_bench"
+path = "tools/down_proj_bench.rs"
+
+[[bin]]
+name = "gemm_scale"
+path = "tools/gemm_scale.rs"
+
+[[bin]]
+name = "q6k_vecdot_bench"
+path = "tools/q6k_vecdot_bench.rs"
+
+[[bin]]
+name = "gemv_single_core_bench"
+path = "tools/gemv_single_core_bench.rs"
+
+[[bin]]
+name = "vec_dot_micro_bench"
+path = "tools/vec_dot_micro_bench.rs"
+
+[[bin]]
+name = "gemv_micro_compare"
+path = "tools/gemv_micro_compare.rs"
+
+[[bin]]
+name = "gemm_single_core_bench"
+path = "tools/gemm_single_core_bench.rs"
+
+[[bin]]
+name = "test_kv_len"
+path = "tools/test_kv_len.rs"
+
+[[bin]]
+name = "test_prefill_decode"
+path = "tools/test_prefill_decode.rs"
+
+[[bin]]
+name = "decode_bench"
+path = "tools/decode_bench.rs"
+
+[[bin]]
+name = "decode_profile"
+path = "tools/decode_profile.rs"
+
+[[bin]]
+name = "decode_gemv_bench"
+path = "tools/decode_gemv_bench.rs"
+
+[[bin]]
+name = "decode_overhead"
+path = "tools/decode_overhead.rs"
+
+[[bin]]
+name = "model_gemv_bench"
+path = "tools/model_gemv_bench.rs"
+
+[[bin]]
+name = "q6k_stride_bench"
+path = "tools/q6k_stride_bench.rs"
+
+[[bin]]
+name = "arena_bench"
+path = "tools/arena_bench.rs"
+
+[[bin]]
+name = "tensor_lookup_bench"
+path = "tools/tensor_lookup_bench.rs"
+
+[[bin]]
+name = "linear_q8k_bench"
+path = "tools/linear_q8k_bench.rs"
+
+[[bin]]
+name = "thread_pool_bench"
+path = "tools/thread_pool_bench.rs"
+[[bin]]
+name = "global_pool_bench"
+path = "tools/global_pool_bench.rs"
+
+[[bin]]
+name = "layer_timing"
+path = "tools/layer_timing.rs"
+
+[[bin]]
+name = "layer_detail"
+path = "tools/layer_detail.rs"
+
+[[bin]]
+name = "prefetch_test"
+path = "tools/prefetch_test.rs"
+
+[[bin]]
+name = "bandwidth_analysis"
+path = "tools/bandwidth_analysis.rs"
+
+[[bin]]
+name = "vecdot_q8_0_bench"
+path = "tools/vecdot_q8_0_bench.rs"
+
+[[bin]]
+name = "q8_0_compare"
+path = "tools/q8_0_compare.rs"
+
+[[bin]]
+name = "flash_attn_kv_test"
+path = "tools/flash_attn_kv_test.rs"

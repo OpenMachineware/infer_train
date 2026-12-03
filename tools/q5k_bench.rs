@@ -1,56 +1,117 @@
-use infer_train::backend::arm::vec_dot::vec_dot_q5_k_q8_k;
-use infer_train::types::{BlockQ5_K, BlockQ8_K};
-use std::hint::black_box;
+// Benchmark Q5_K GEMM performance
+use infer_train::backend::arm::{gemm, linear, quant};
+use infer_train::types::{BlockQ5_K, BlockQ8_K, QK_K};
 use std::time::Instant;
 
+fn zero_q8k() -> BlockQ8_K {
+    BlockQ8_K { d: 0.0, qs: [0i8; 256], bsums: [0i16; 16] }
+}
+
 fn main() {
-    let nb = 4; // 4 blocks = 1024 features
-    let n_iters = 10000;
+    // Test with actual model dimensions (DeepSeek-R1-Distill-Qwen-1.5B)
+    // hidden_size = 1536, intermediate_size = 8960
+    let hidden_size = 1536;
+    let intermediate_size = 8960;
+    let n_tokens = 512;
+    let n_threads = 8;
 
-    // Create test data
-    let mut x: Vec<BlockQ5_K> = vec![unsafe { std::mem::zeroed() }; nb];
-    let mut y: Vec<BlockQ8_K> = vec![unsafe { std::mem::zeroed() }; nb];
+    let nb = hidden_size / QK_K;
 
-    // Initialize with non-zero values
-    for i in 0..nb {
-        x[i].d = half::f16::to_bits(half::f16::from_f32(1.0));
-        x[i].dmin = half::f16::to_bits(half::f16::from_f32(0.5));
-        for j in 0..x[i].scales.len() {
-            x[i].scales[j] = (i * 10 + j) as u8;
-        }
-        for j in 0..x[i].qs.len() {
-            x[i].qs[j] = ((i + j) % 256) as u8;
-        }
-        for j in 0..x[i].qh.len() {
-            x[i].qh[j] = ((i + j) % 256) as u8;
-        }
+    println!("Testing Q5_K GEMM with model dimensions:");
+    println!(
+        "  hidden_size: {}, intermediate_size: {}",
+        hidden_size, intermediate_size
+    );
+    println!("  n_tokens: {}, n_threads: {}", n_tokens, n_threads);
 
-        y[i].d = 1.0;
-        for j in 0..y[i].bsums.len() {
-            y[i].bsums[j] = ((i + j) * 10) as i16;
-        }
-        for j in 0..y[i].qs.len() {
-            y[i].qs[j] = ((i + j + 1) % 128) as i8;
-        }
-    }
+    // Gate projection: intermediate_size x hidden_size
+    let gate_weight =
+        vec![0u8; intermediate_size * nb * std::mem::size_of::<BlockQ5_K>()];
+    let input = vec![zero_q8k(); n_tokens * nb];
+    let mut output = vec![0.0f32; n_tokens * intermediate_size];
 
     // Warmup
-    for i in 0..1000 {
-        let idx = i % nb;
-        let _ =
-            black_box(vec_dot_q5_k_q8_k(&x[idx..idx + 1], &y[idx..idx + 1]));
+    for _ in 0..5 {
+        gemm::mul_mat_q5_k(
+            &gate_weight,
+            0,
+            &input,
+            &mut output,
+            intermediate_size,
+            hidden_size,
+            n_tokens,
+            n_threads,
+        )
+        .unwrap();
+    }
+
+    // Benchmark
+    let iterations = 20;
+    let start = Instant::now();
+    for _ in 0..iterations {
+        gemm::mul_mat_q5_k(
+            &gate_weight,
+            0,
+            &input,
+            &mut output,
+            intermediate_size,
+            hidden_size,
+            n_tokens,
+            n_threads,
+        )
+        .unwrap();
+    }
+    let elapsed = start.elapsed();
+    let ms = elapsed.as_nanos() as f64 / iterations as f64 / 1_000_000.0;
+    let flops =
+        2.0 * intermediate_size as f64 * hidden_size as f64 * n_tokens as f64;
+    let gflops = flops / (ms * 1_000_000.0);
+
+    println!("\nGate projection ({} x {}):", intermediate_size, hidden_size);
+    println!("  Time: {:.2} ms", ms);
+    println!("  GFLOPS: {:.1}", gflops);
+
+    // QKV projection: hidden_size x hidden_size
+    let qkv_weight =
+        vec![0u8; hidden_size * nb * std::mem::size_of::<BlockQ5_K>()];
+    let mut qkv_output = vec![0.0f32; n_tokens * hidden_size];
+
+    // Warmup
+    for _ in 0..5 {
+        gemm::mul_mat_q5_k(
+            &qkv_weight,
+            0,
+            &input,
+            &mut qkv_output,
+            hidden_size,
+            hidden_size,
+            n_tokens,
+            n_threads,
+        )
+        .unwrap();
     }
 
     // Benchmark
     let start = Instant::now();
-    let mut sum = 0.0f32;
-    for i in 0..n_iters {
-        let idx = i % nb;
-        sum += black_box(vec_dot_q5_k_q8_k(&x[idx..idx + 1], &y[idx..idx + 1]));
+    for _ in 0..iterations {
+        gemm::mul_mat_q5_k(
+            &qkv_weight,
+            0,
+            &input,
+            &mut qkv_output,
+            hidden_size,
+            hidden_size,
+            n_tokens,
+            n_threads,
+        )
+        .unwrap();
     }
     let elapsed = start.elapsed();
+    let ms = elapsed.as_nanos() as f64 / iterations as f64 / 1_000_000.0;
+    let flops = 2.0 * hidden_size as f64 * hidden_size as f64 * n_tokens as f64;
+    let gflops = flops / (ms * 1_000_000.0);
 
-    let ns_per_iter = elapsed.as_nanos() as f64 / n_iters as f64;
-    println!("Q5_K vec_dot (nb=1): {:.2} ns/iter", ns_per_iter);
-    println!("Sum: {}", sum);
+    println!("\nQKV projection ({} x {}):", hidden_size, hidden_size);
+    println!("  Time: {:.2} ms", ms);
+    println!("  GFLOPS: {:.1}", gflops);
 }

@@ -51,36 +51,51 @@ fn main() {
     let tokens: Vec<u32> = (0..cli.tokens as u32).collect();
 
     let mut executor = ForwardExecutor::new(model);
+    executor.enable_timing();
 
-    // Warmup
-    let _ = executor.forward_batch(&tokens);
+    // Warmup - multiple iterations to ensure all weights are cached
+    for _ in 0..3 {
+        let _ = executor.forward_batch(&tokens);
+        executor.reset();
+    }
 
-    // Profile each iteration
+    // Profile each iteration (reuse same executor to avoid I/O overhead)
     let mut total_times = Vec::new();
 
-    for _iter in 0..cli.iterations {
-        let gguf = GgufFile::load(&cli.model).expect("Failed to load model");
-        let tokenizer = create_tokenizer(
-            gguf.tokenizer_metadata().expect("Failed to get metadata"),
-        )
-        .expect("Failed to create tokenizer");
-        let model = SimpleModel::load(&cli.model, tokenizer)
-            .expect("Failed to load model");
-        let mut exec = ForwardExecutor::new(model);
-
+    for iter in 0..cli.iterations {
+        executor.reset();
         let start = Instant::now();
-        let _ = exec.forward_batch(&tokens);
+        let _ = executor.forward_batch(&tokens);
         let elapsed = start.elapsed();
-        total_times.push(elapsed.as_millis() as f64);
+        let ms = elapsed.as_millis() as f64;
+        total_times.push(ms);
+        println!("Iteration {}: {:.2} ms", iter, ms);
     }
 
     let avg_total: f64 =
         total_times.iter().sum::<f64>() / cli.iterations as f64;
     println!(
-        "Total prefill: {:.2} ms ({:.1} t/s)",
+        "\nTotal prefill: {:.2} ms ({:.1} t/s)",
         avg_total,
         cli.tokens as f64 / (avg_total / 1000.0)
     );
+    println!();
+
+    // Print timing breakdown
+    if let Some(timing) = executor.timing() {
+        println!("=== Timing Breakdown ===");
+        let mut ops: Vec<_> = timing.ops.iter().collect();
+        ops.sort_by(|a, b| b.1.total_us.cmp(&a.1.total_us));
+        for (op, stats) in &ops {
+            println!(
+                "  {}: total={:.2}ms, count={}, avg={:.2}us",
+                op,
+                stats.total_us as f64 / 1000.0,
+                stats.count,
+                stats.total_us as f64 / stats.count as f64
+            );
+        }
+    }
     println!();
 
     // Profile individual operations by instrumenting forward

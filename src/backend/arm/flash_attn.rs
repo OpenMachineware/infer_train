@@ -684,14 +684,10 @@ pub fn flash_attn_q8_0_optimized(
                 // Step 1: Quantize Q to Q8_0 once (key optimization!)
                 crate::backend::arm::quant::quantize_q8_0(q, q_q8);
 
-                // Step 2: Compute all Q·K scores using Q8_0 × Q8_0 vec_dot
-                for i_kv in 0..n_kv {
-                    let k_row =
-                        &k_cache[i_kv * nb_per_row..(i_kv + 1) * nb_per_row];
-                    scores[i_kv] =
-                        crate::backend::arm::vec_dot::vec_dot_q8_0(q_q8, k_row)
-                            * scale;
-                }
+                // Step 2: Compute all Q·K scores using batch function
+                crate::backend::arm::vec_dot::vec_dot_q8_0_batch_k(
+                    q_q8, k_cache, scores, nb_per_row, n_kv, scale,
+                );
 
                 // Step 3: Online softmax with V accumulation using vec_mad
                 let mut m = f32::NEG_INFINITY;
@@ -703,7 +699,7 @@ pub fn flash_attn_q8_0_optimized(
                 }
 
                 for i_kv in 0..n_kv {
-                    let mut kq = scores[i_kv];
+                    let kq = scores[i_kv];
 
                     // Online softmax update
                     let m_old = m;
