@@ -25,6 +25,12 @@ fn main() {
     let mut executor = ForwardExecutor::new(model);
     executor.enable_timing();
 
+    // Print thread count
+    println!(
+        "Threads: {} (decode), {} (batch)",
+        executor.n_threads, executor.n_threads_batch
+    );
+
     let n_tokens = 512;
     let vocab_size = executor.model.config().vocab_size;
     let tokens: Vec<u32> =
