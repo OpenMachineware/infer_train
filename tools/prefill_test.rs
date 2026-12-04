@@ -23,6 +23,7 @@ fn main() {
         SimpleModel::load(model_path, tokenizer).expect("Failed to load model");
 
     let mut executor = ForwardExecutor::new(model);
+    executor.enable_timing();
 
     let n_tokens = 512;
     let vocab_size = executor.model.config().vocab_size;
@@ -50,4 +51,9 @@ fn main() {
         tps,
         avg_ns as f64 / 1e6
     );
+
+    // Print timing breakdown
+    if let Some(timing) = executor.timing() {
+        timing.print_summary();
+    }
 }
