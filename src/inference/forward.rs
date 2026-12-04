@@ -808,7 +808,7 @@ impl ForwardExecutor {
             QuantFormat::None => normed_len,
         };
 
-        // QKV projections - batch execution with single sync (like llama.cpp graph)
+        // QKV projections - batch execution with single sync
         // Reduces thread pool sync overhead from 3 to 1
         let q: &mut [f32] = self.arena.alloc_zeroed(n_heads * head_dim);
         let k: &mut [f32] = self.arena.alloc_zeroed(n_kv_heads * head_dim);
@@ -1293,28 +1293,16 @@ impl ForwardExecutor {
         let quant_format = self.quant_buf_batch.active;
         let in_features = hidden_size;
 
-        // Batch QKV projections using tiled GEMV
+        // Batch QKV projections - single synchronization using graph execution
+        // CRITICAL: All GEMMs share one thread pool sync
         let t_qkv = std::time::Instant::now();
-        self.linear_quantized_batch(
+
+        self.linear_gemm_batch_graph(
             quant_format,
             in_features,
             n_tokens,
-            &weights.attn_q,
-            q,
-        )?;
-        self.linear_quantized_batch(
-            quant_format,
-            in_features,
-            n_tokens,
-            &weights.attn_k,
-            k,
-        )?;
-        self.linear_quantized_batch(
-            quant_format,
-            in_features,
-            n_tokens,
-            &weights.attn_v,
-            v,
+            &[&weights.attn_q, &weights.attn_k, &weights.attn_v],
+            &mut [q, k, v],
         )?;
         self.time_op("qkv_proj", t_qkv.elapsed().as_micros() as u64);
 
@@ -1353,27 +1341,78 @@ impl ForwardExecutor {
             k_normed[..k.len()].copy_from_slice(k);
         }
 
-        // Batch RoPE with position offsets
+        // Batch RoPE with position offsets - parallel execution
         let t_rope = std::time::Instant::now();
-        for token_idx in 0..n_tokens {
-            let pos = self.seq_pos + token_idx;
-            rope_f32_inplace(
-                &mut q_normed[token_idx * n_heads * head_dim
-                    ..(token_idx + 1) * n_heads * head_dim],
-                pos,
-                head_dim,
-                head_dim,
-                config.rope_freq_base,
+
+        // Parallel RoPE using work stealing
+        let seq_pos = self.seq_pos;
+        let rope_freq_base = config.rope_freq_base;
+
+        #[repr(C)]
+        struct RopeWork {
+            q_normed: usize,
+            k_normed: usize,
+            n_heads: usize,
+            n_kv_heads: usize,
+            head_dim: usize,
+            seq_pos: usize,
+            rope_freq_base: f32,
+        }
+
+        let work = RopeWork {
+            q_normed: q_normed.as_mut_ptr() as usize,
+            k_normed: k_normed.as_mut_ptr() as usize,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            seq_pos,
+            rope_freq_base,
+        };
+
+        unsafe fn rope_work_fn(token_idx: usize, _tid: usize, data: *const u8) {
+            let work = &*(data as *const RopeWork);
+            let q_normed = work.q_normed as *mut f32;
+            let k_normed = work.k_normed as *mut f32;
+            let pos = work.seq_pos + token_idx;
+
+            // RoPE for Q
+            let q_start = token_idx * work.n_heads * work.head_dim;
+            let q_slice = std::slice::from_raw_parts_mut(
+                q_normed.add(q_start),
+                work.n_heads * work.head_dim,
             );
             rope_f32_inplace(
-                &mut k_normed[token_idx * n_kv_heads * head_dim
-                    ..(token_idx + 1) * n_kv_heads * head_dim],
+                q_slice,
                 pos,
-                head_dim,
-                head_dim,
-                config.rope_freq_base,
+                work.head_dim,
+                work.head_dim,
+                work.rope_freq_base,
+            );
+
+            // RoPE for K
+            let k_start = token_idx * work.n_kv_heads * work.head_dim;
+            let k_slice = std::slice::from_raw_parts_mut(
+                k_normed.add(k_start),
+                work.n_kv_heads * work.head_dim,
+            );
+            rope_f32_inplace(
+                k_slice,
+                pos,
+                work.head_dim,
+                work.head_dim,
+                work.rope_freq_base,
             );
         }
+
+        unsafe {
+            crate::backend::thread_pool::parallel_stealing_raw(
+                n_tokens,
+                self.n_threads_batch,
+                rope_work_fn,
+                &work as *const _ as *const u8,
+            );
+        }
+
         self.time_op("rope", t_rope.elapsed().as_micros() as u64);
 
         // Batch KV cache update
@@ -1452,100 +1491,17 @@ impl ForwardExecutor {
         self.time_op("ffn_quant", t_ffn_quant.elapsed().as_micros() as u64);
         let ffn_quant_format = self.quant_buf_batch.active;
 
-        // Batch Gate/Up projections - parallel execution
+        // Batch Gate/Up projections - single synchronization using graph execution
+        // CRITICAL: Both GEMMs share one thread pool sync, matching llama.cpp's graph pattern
         let t_gate_up = std::time::Instant::now();
 
-        // Extract weight data before parallel execution
-        let gate_tensor = self.model.get_tensor_meta(&weights.ffn_gate);
-        let up_tensor = self.model.get_tensor_meta(&weights.ffn_up);
-        let gate_weight = self.model.get_tensor(&weights.ffn_gate);
-        let up_weight = self.model.get_tensor(&weights.ffn_up);
-
-        // Parallel execution when we have enough threads and valid weights
-        let n_threads_gate = (self.n_threads_batch + 1) / 2;
-        let n_threads_up = self.n_threads_batch - n_threads_gate;
-        let parallel_ok = gate_tensor.is_some()
-            && up_tensor.is_some()
-            && gate_weight.is_some()
-            && up_weight.is_some()
-            && n_threads_up > 0;
-
-        if parallel_ok {
-            let gate_tensor = gate_tensor.unwrap();
-            let up_tensor = up_tensor.unwrap();
-            let gate_weight = gate_weight.unwrap();
-            let up_weight = up_weight.unwrap();
-            let gate_stride =
-                gate_tensor.strides.get(1).copied().unwrap_or(0) as usize;
-            let up_stride =
-                up_tensor.strides.get(1).copied().unwrap_or(0) as usize;
-            let quant_type = gate_tensor.quant_type;
-            let intermediate_size = gate.len() / n_tokens;
-
-            match (ffn_quant_format, quant_type) {
-                (QuantFormat::Q8_K, crate::types::QuantType::Q5_K) => {
-                    // Use parallel_fixed_raw to avoid global pool contention
-                    let q8_k_input = &self.quant_buf_batch.q8_k;
-                    std::thread::scope(|s| {
-                        s.spawn(|| {
-                            let _ = crate::backend::arm::gemm::mul_mat_q5_k_parallel_safe(
-                                gate_weight,
-                                gate_stride,
-                                q8_k_input,
-                                gate,
-                                intermediate_size,
-                                hidden_size,
-                                n_tokens,
-                                n_threads_gate,
-                            );
-                        });
-                        let _ = crate::backend::arm::gemm::mul_mat_q5_k_parallel_safe(
-                            up_weight,
-                            up_stride,
-                            q8_k_input,
-                            up,
-                            intermediate_size,
-                            hidden_size,
-                            n_tokens,
-                            n_threads_up,
-                        );
-                    });
-                }
-                _ => {
-                    // Fallback to sequential for other quant types
-                    self.linear_quantized_batch(
-                        ffn_quant_format,
-                        hidden_size,
-                        n_tokens,
-                        &weights.ffn_gate,
-                        gate,
-                    )?;
-                    self.linear_quantized_batch(
-                        ffn_quant_format,
-                        hidden_size,
-                        n_tokens,
-                        &weights.ffn_up,
-                        up,
-                    )?;
-                }
-            }
-        } else {
-            // Fallback to sequential
-            self.linear_quantized_batch(
-                ffn_quant_format,
-                hidden_size,
-                n_tokens,
-                &weights.ffn_gate,
-                gate,
-            )?;
-            self.linear_quantized_batch(
-                ffn_quant_format,
-                hidden_size,
-                n_tokens,
-                &weights.ffn_up,
-                up,
-            )?;
-        }
+        self.linear_gemm_batch_graph(
+            ffn_quant_format,
+            hidden_size,
+            n_tokens,
+            &[&weights.ffn_gate, &weights.ffn_up],
+            &mut [gate, up],
+        )?;
         self.time_op("gate_up_proj", t_gate_up.elapsed().as_micros() as u64);
 
         // Batch SwiGLU
@@ -1992,6 +1948,90 @@ impl ForwardExecutor {
             }
             QuantFormat::None => Err("No quantized input available".into()),
         }
+    }
+
+    /// Execute multiple GEMM operations with single synchronization (for prefill)
+    /// Reduces thread pool sync overhead from N to 1
+    fn linear_gemm_batch_graph(
+        &self,
+        quant_format: QuantFormat,
+        in_features: usize,
+        n_tokens: usize,
+        weight_names: &[&str],
+        outputs: &mut [&mut [f32]],
+    ) -> Result<(), String> {
+        if weight_names.len() != outputs.len() {
+            return Err("weight_names and outputs length mismatch".into());
+        }
+
+        if quant_format != QuantFormat::Q8_K {
+            // Fallback to sequential for other formats
+            for (i, weight_name) in weight_names.iter().enumerate() {
+                self.linear_quantized_batch(
+                    quant_format,
+                    in_features,
+                    n_tokens,
+                    weight_name,
+                    outputs[i],
+                )?;
+            }
+            return Ok(());
+        }
+
+        let nb = in_features / QK_K;
+        let q8_k_input = &self.quant_buf_batch.q8_k;
+
+        // Collect GEMM operations
+        let mut gemm_ops: Vec<crate::backend::arm::gemm::GemmOp> = Vec::new();
+
+        for (i, weight_name) in weight_names.iter().enumerate() {
+            let tensor = self
+                .model
+                .get_tensor_meta(weight_name)
+                .ok_or(format!("Weight '{}' not found", weight_name))?;
+
+            let weight_data = self
+                .model
+                .get_tensor(weight_name)
+                .ok_or(format!("Weight data '{}' not found", weight_name))?;
+
+            let stride = tensor.strides.get(1).copied().unwrap_or(0) as usize;
+            let out_features = outputs[i].len() / n_tokens;
+            let quant_type = tensor.quant_type;
+
+            let op = crate::backend::arm::gemm::GemmOp::new(
+                weight_data,
+                stride,
+                q8_k_input,
+                outputs[i],
+                out_features,
+                in_features,
+                n_tokens,
+                quant_type,
+            );
+
+            gemm_ops.push(op);
+        }
+
+        // Calculate total chunks
+        let total_chunks: usize = gemm_ops.iter().map(|op| op.n_chunks()).sum();
+
+        // Use graph executor for single synchronization
+        let graph_op = crate::backend::thread_pool::GraphOp::new(
+            total_chunks,
+            crate::backend::arm::gemm::gemm_graph_work_fn,
+            &gemm_ops as *const _ as *const u8,
+        );
+
+        // Execute with barrier synchronization
+        unsafe {
+            self.graph_executor.execute(&[graph_op]);
+        }
+
+        // Prevent Vec from being dropped while executor might still reference it
+        std::mem::forget(gemm_ops);
+
+        Ok(())
     }
 
     /// Batch linear with F32 input

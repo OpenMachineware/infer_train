@@ -758,7 +758,7 @@ pub fn flash_attn_q8_0_optimized(
 // Tiled Flash Attention for batch prefill
 // ============================================================================
 
-/// Tile sizes for flash attention (matching llama.cpp)
+/// Tile sizes for flash attention
 const Q_TILE_SZ: usize = 32; // Number of Q vectors per tile
 const KV_TILE_SZ: usize = 128; // Number of KV rows per tile
 

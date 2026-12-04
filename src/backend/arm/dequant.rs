@@ -107,7 +107,7 @@ pub fn dequantize_q4_k_block(block: &BlockQ4_K) -> [f32; QK_K] {
 
 /// Dequantize Q5_K block to F32
 /// Q5_K uses 5 bits per value: 4 bits from qs + 1 bit from qh
-/// Matches llama.cpp's dequantize_row_q5_K exactly
+/// Dequantize Q5_K row
 pub fn dequant_q5_k(data: &[u8], out: &mut [f32], count: usize) {
     let nb = count / QK_K;
     let block_size = std::mem::size_of::<BlockQ5_K>();
@@ -169,7 +169,7 @@ pub fn dequant_q5_k(data: &[u8], out: &mut [f32], count: usize) {
 
 /// Dequantize a single Q5_K block to F32
 /// Returns array of 256 F32 values
-/// Matches llama.cpp's dequantize_row_q5_K exactly
+/// Dequantize Q5_K row
 pub fn dequant_q5_k_block(block: &BlockQ5_K) -> [f32; QK_K] {
     let mut result = [0.0f32; QK_K];
 
@@ -220,7 +220,7 @@ pub fn dequant_q5_k_block(block: &BlockQ5_K) -> [f32; QK_K] {
 
 /// Dequantize Q6_K block to F32
 /// Used for embedding lookup (Q6_K embedding -> F32 hidden)
-/// Matches llama.cpp's dequantize_row_q6_K exactly
+/// Dequantize Q6_K row
 pub fn dequant_q6_k(data: &[u8], out: &mut [f32], count: usize) {
     let nb = count / QK_K;
     let block_size = std::mem::size_of::<BlockQ6_K>();
@@ -233,7 +233,7 @@ pub fn dequant_q6_k(data: &[u8], out: &mut [f32], count: usize) {
         let d = f16::from_bits(block.d).to_f32();
 
         // Process 256 values in two 128-value chunks
-        // Matches llama.cpp's loop structure exactly
+        // Loop structure
         for n in 0..2 {
             let ql_offset = n * 64; // ql pointer advances 64 per 128 values
             let qh_offset = n * 32; // qh pointer advances 32 per 128 values
@@ -277,7 +277,7 @@ pub fn dequant_q6_k(data: &[u8], out: &mut [f32], count: usize) {
 
 /// Dequantize a single Q6_K block to F32
 /// Returns array of 256 F32 values
-/// Matches llama.cpp's dequantize_row_q6_K exactly
+/// Dequantize Q6_K row
 pub fn dequantize_q6_k_block(block: &BlockQ6_K) -> [f32; QK_K] {
     let mut result = [0.0f32; QK_K];
 

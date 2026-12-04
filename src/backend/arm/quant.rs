@@ -11,7 +11,7 @@ use crate::types::{BlockQ8_0, BlockQ8_K, QK_K, QK8_0};
 
 /// Quantize FP32 vector to Q8_K format
 /// Q8_K is used as input format for vec_dot with K-quant weights
-/// Matches llama.cpp's quantize_row_q8_K_ref exactly
+/// Quantize row to Q8_K
 pub fn quantize_row_q8_k(x: &[f32], y: &mut [BlockQ8_K]) {
     assert!(x.len() % QK_K == 0);
     let nb = x.len() / QK_K;
@@ -38,7 +38,7 @@ pub fn quantize_row_q8_k(x: &[f32], y: &mut [BlockQ8_K]) {
             continue;
         }
 
-        // Calculate inverse scale: -127/max (matches llama.cpp)
+        // Calculate inverse scale: -127/max
         // This preserves the sign of max in the scale
         let iscale = -127.0 / max;
 
@@ -63,7 +63,7 @@ pub fn quantize_row_q8_k(x: &[f32], y: &mut [BlockQ8_K]) {
 }
 
 /// Quantize FP32 to Q8_K (NEON optimized version)
-/// Matches llama.cpp's quantize_row_q8_K_ref
+/// Quantize row to Q8_K
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
 pub unsafe fn quantize_row_q8_k_neon(x: &[f32], y: &mut [BlockQ8_K]) {

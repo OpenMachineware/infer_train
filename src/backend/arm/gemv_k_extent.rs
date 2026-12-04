@@ -2,7 +2,6 @@
 // Copyright 2026 Jia Liu
 
 // K-extent GEMV implementation for decode (single token) optimization
-// Based on llama.cpp's narrow path in tiled.cpp
 
 use crate::types::fp16_to_fp32;
 use crate::types::{BlockQ5_K, BlockQ6_K, BlockQ8_K, QK_K};
@@ -23,13 +22,13 @@ macro_rules! vdotq_s32_inline {
     }};
 }
 
-/// Tile dimensions matching llama.cpp
+/// Tile dimensions
 const TILE_K: usize = 256; // one QK_K block
 const MICRO: usize = 16; // microtile edge
 const NB_QK: usize = 8; // subblocks per 256-K for Q4_K/Q5_K
 
 /// Calculate optimal k_extent for narrow path (n_rows <= 16)
-/// From llama.cpp: fit weights in 31KB to leave room for scales
+/// Fit weights in 31KB to leave room for scales
 #[inline]
 fn narrow_k_extent(n_rows: usize, k: usize) -> usize {
     let l1 = 31 * 1024; // 31KB for weights, leaving room for scales

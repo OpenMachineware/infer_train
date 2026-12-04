@@ -2,7 +2,7 @@
 // Copyright 2026 Jia Liu
 
 // GEMV (single-token matrix-vector multiplication) for decode path
-// with K-extent optimization for L1 cache reuse (llama.cpp style)
+// with K-extent optimization for L1 cache reuse
 
 use crate::types::{
     BlockIQ4XS, BlockQ4_0, BlockQ4_K, BlockQ5_K, BlockQ6_K, BlockQ8_0,
@@ -16,21 +16,18 @@ use super::vec_dot::{
 
 pub const QK4_0: usize = 32;
 
-// Block-tiling size from llama.cpp
+// Block-tiling size
 // Use 64 for decode to reduce atomic operation overhead
-// llama.cpp uses chunk_size=64 when nr1==1 (decode mode)
 const BLOCK_ROWS: usize = 64;
 
 // K-extent: how many K blocks to process at once for L1 cache reuse
-// llama.cpp: k_extent = L1_size / (16 + n_rows), aligned to 256
 // For quantized: we want to fit weight blocks + input blocks in L1
-// L1 = 128KB on M1 Pro, but use 31KB for safety (like llama.cpp)
+// L1 = 128KB on M1 Pro, but use 31KB for safety
 // 31KB / (size_of(BlockQ4_K) + size_of(BlockQ8_K)) ≈ 31KB / (144+256) ≈ 77 blocks
 // Use 64 blocks (16KB) to be safe and allow room for other data
 const K_EXTENT_BLOCKS: usize = 64; // 64 * 256 = 16384 elements per K chunk
 
 // Work stealing threshold: use fixed distribution when n_chunks < n_threads * 4
-// This matches llama.cpp's strategy in ggml-cpu.c:1468
 
 // ============================================================================
 // Vec dot wrappers for type erasure
@@ -294,7 +291,7 @@ pub unsafe fn gemv_iq4_xs_transposed(
         nb * std::mem::size_of::<BlockIQ4XS>()
     };
 
-    // Auto-compute thread allocation (llama.cpp style)
+    // Auto-compute thread allocation
     let (n_threads, chunk_size, _) =
         crate::backend::thread_pool::gemv_thread_strategy(
             out_features,
@@ -394,7 +391,7 @@ pub unsafe fn gemv_q4_0_transposed(
 }
 
 // ============================================================================
-// Batch GEMV with single synchronization (like llama.cpp graph execution)
+// Batch GEMV with single synchronization
 // ============================================================================
 
 /// Vec dot function type
@@ -453,7 +450,7 @@ impl GemvOp {
 }
 
 /// Execute multiple GEMV operations with single synchronization
-/// Supports mixed quantization types (like llama.cpp type_traits_cpu dispatch)
+/// Supports mixed quantization types
 pub unsafe fn gemv_batch(ops: &[GemvOp], max_threads: usize) {
     if ops.is_empty() {
         return;

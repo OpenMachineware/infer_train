@@ -227,7 +227,7 @@ pub unsafe fn vec_dot_q4_0_q8_0_neon(x: &[BlockQ4_0], y: &[BlockQ8_0]) -> f32 {
 }
 
 /// Q4_K × Q8_K vector dot product (NEON implementation)
-/// Accepts raw pointers like llama.cpp, zero-overhead type conversion inside.
+/// Accepts raw pointers, zero-overhead type conversion inside.
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon,dotprod")]
 #[allow(unsafe_op_in_unsafe_fn)]
@@ -236,7 +236,7 @@ pub unsafe fn vec_dot_q4_k_q8_k_neon(
     y_ptr: *const u8,
     nb: usize,
 ) -> f32 {
-    // Zero-overhead type conversion (like llama.cpp)
+    // Zero-overhead type conversion
     let x = x_ptr as *const BlockQ4_K;
     let y = y_ptr as *const BlockQ8_K;
 
@@ -289,7 +289,7 @@ pub unsafe fn vec_dot_q4_k_q8_k_neon(
         );
         let min_sum = vaddvq_s32(prod);
 
-        // Get scales from utmp (use indexed access like llama.cpp)
+        // Get scales from utmp
         let scales = utmp.as_ptr() as *const u8;
 
         let mut q4 = x_i.qs.as_ptr();
@@ -309,10 +309,10 @@ pub unsafe fn vec_dot_q4_k_q8_k_neon(
             let q8bytes = vld1q_s8_x2(q8);
             q8 = q8.add(32);
 
-            // Chained SDOT exactly like llama.cpp
+            // Chained SDOT
             let p1 =
                 vdotq_s32(vdotq_s32(vzero, q4l_0, q8bytes.0), q4l_1, q8bytes.1);
-            // Indexed access like llama.cpp: scales[2*j+0]
+            // Indexed access: scales[2*j+0]
             sumi1 += vaddvq_s32(p1) * *scales.add(2 * j) as i32;
 
             // Second q8 load for high nibbles
@@ -322,10 +322,10 @@ pub unsafe fn vec_dot_q4_k_q8_k_neon(
             let q4h_0 = vreinterpretq_s8_u8(vshrq_n_u8(q4bits.0, 4));
             let q4h_1 = vreinterpretq_s8_u8(vshrq_n_u8(q4bits.1, 4));
 
-            // Chained SDOT exactly like llama.cpp
+            // Chained SDOT
             let p2 =
                 vdotq_s32(vdotq_s32(vzero, q4h_0, q8bytes.0), q4h_1, q8bytes.1);
-            // Indexed access like llama.cpp: scales[2*j+1]
+            // Indexed access: scales[2*j+1]
             sumi2 += vaddvq_s32(p2) * *scales.add(2 * j + 1) as i32;
         }
 
@@ -336,7 +336,7 @@ pub unsafe fn vec_dot_q4_k_q8_k_neon(
 }
 
 /// Q5_K × Q8_K vector dot product (NEON implementation)
-/// Matches llama.cpp's ggml_vec_dot_q5_K_q8_K exactly.
+/// Q5_K × Q8_K vector dot product (NEON DOT implementation)
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon,dotprod")]
 #[allow(unsafe_op_in_unsafe_fn)]
@@ -345,7 +345,7 @@ pub unsafe fn vec_dot_q5_k_q8_k_neon(
     y_ptr: *const u8,
     nb: usize,
 ) -> f32 {
-    // Zero-overhead type conversion (like llama.cpp)
+    // Zero-overhead type conversion
     let x = x_ptr as *const BlockQ5_K;
     let y = y_ptr as *const u8 as *const BlockQ8_K;
 
@@ -434,7 +434,7 @@ pub unsafe fn vec_dot_q5_k_q8_k_neon(
             let q5bytes_3 =
                 vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(q5bits.1, 4), q5h_3));
 
-            // Chained SDOT exactly like llama.cpp, with scale pointer increment
+            // Chained SDOT, with scale pointer increment
             let scale0 = *scales;
             scales = scales.add(1);
             sumi += vaddvq_s32(vdotq_s32(
@@ -458,7 +458,7 @@ pub unsafe fn vec_dot_q5_k_q8_k_neon(
 }
 
 /// Q6_K × Q8_K vector dot product (NEON implementation)
-/// Uses delayed 32-subtraction optimization from llama.cpp:
+/// Uses delayed 32-subtraction optimization:
 /// Instead of (q6 - 32) * q8, compute q6 * q8 first, then subtract 32 * sum(q8) * scale at the end
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon,dotprod")]
@@ -468,7 +468,7 @@ pub unsafe fn vec_dot_q6_k_q8_k_neon(
     y_ptr: *const u8,
     nb: usize,
 ) -> f32 {
-    // Zero-overhead type conversion (like llama.cpp)
+    // Zero-overhead type conversion
     let x = x_ptr as *const BlockQ6_K;
     let y = y_ptr as *const u8 as *const BlockQ8_K;
 
@@ -497,7 +497,7 @@ pub unsafe fn vec_dot_q6_k_q8_k_neon(
             let ql_bits = vld1q_u8_x4(ql.add(j * 64));
 
             // Extract high 2 bits for each of 8 blocks (16 elements each)
-            // Combine with low 4 bits (without subtracting 32 - optimization from llama.cpp)
+            // Combine with low 4 bits (without subtracting 32)
             let q6h_0 = vshlq_n_u8(vandq_u8(m2b, qh_bits.0), 4);
             let q6h_1 = vshlq_n_u8(vandq_u8(m2b, qh_bits.1), 4);
             let q6h_2 = vshlq_n_u8(vandq_u8(m2b, vshrq_n_u8(qh_bits.0, 2)), 4);
@@ -855,7 +855,7 @@ pub fn vec_dot_q4_k_q8_k(x: &[BlockQ4_K], y: &[BlockQ8_K]) -> f32 {
     }
 }
 
-/// Raw pointer interface for GEMV (zero-overhead, like llama.cpp)
+/// Raw pointer interface for GEMV (zero-overhead)
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon,dotprod")]
 pub unsafe fn vec_dot_q4_k_q8_k_raw(
@@ -981,7 +981,7 @@ pub fn vec_dot_q5_k_q8_k(x: &[BlockQ5_K], y: &[BlockQ8_K]) -> f32 {
     }
 }
 
-/// Raw pointer interface for GEMV (zero-overhead, like llama.cpp)
+/// Raw pointer interface for GEMV (zero-overhead)
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon,dotprod")]
 pub unsafe fn vec_dot_q5_k_q8_k_raw(
@@ -1003,7 +1003,7 @@ pub fn vec_dot_q6_k_q8_k(x: &[BlockQ6_K], y: &[BlockQ8_K]) -> f32 {
     }
 }
 
-/// Raw pointer interface for GEMV (zero-overhead, like llama.cpp)
+/// Raw pointer interface for GEMV (zero-overhead)
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon,dotprod")]
 pub unsafe fn vec_dot_q6_k_q8_k_raw(
@@ -1021,7 +1021,7 @@ pub unsafe fn vec_dot_q6_k_q8_k_raw(
 /// Q4_K × Q8_K two-row dot product using MMLA (i8mm)
 /// Computes two rows simultaneously for better memory bandwidth utilization.
 /// Returns (sum0, sum1) for the two rows.
-/// Based on llama.cpp's NEON MMLA implementation.
+/// NEON MMLA implementation.
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon,i8mm")]
 #[allow(unsafe_op_in_unsafe_fn)]
@@ -1679,12 +1679,198 @@ pub unsafe fn vec_dot_q6_k_q8_k_2rows_1input(
     (sum0, sum1)
 }
 
+/// Q5_K × Q8_K two-row dot product with single input
+/// Computes two output rows from one input (for GEMM prefill optimization).
+/// Returns (sum0, sum1) for the two rows.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,dotprod")]
+#[allow(unsafe_op_in_unsafe_fn)]
+pub unsafe fn vec_dot_q5_k_q8_k_2rows_1input(
+    x0: &[BlockQ5_K],
+    x1: &[BlockQ5_K],
+    y: &[BlockQ8_K],
+) -> (f32, f32) {
+    let nb = x0.len();
+    debug_assert_eq!(nb, x1.len());
+    debug_assert_eq!(nb, y.len());
+
+    let m4b = vdupq_n_u8(0xF);
+    let mone = vdupq_n_u8(1);
+    let mtwo = vdupq_n_u8(2);
+    let mzero = vdupq_n_s32(0);
+
+    const KMASK1: u32 = 0x3f3f3f3f;
+    const KMASK2: u32 = 0x0f0f0f0f;
+    const KMASK3: u32 = 0x03030303;
+
+    let mut sum0 = 0.0f32;
+    let mut sum1 = 0.0f32;
+
+    for i in 0..nb {
+        let x0_i = x0.get_unchecked(i);
+        let x1_i = x1.get_unchecked(i);
+        let y_i = y.get_unchecked(i);
+
+        let d0 = y_i.d * fp16_to_fp32(x0_i.d);
+        let dmin0 = y_i.d * fp16_to_fp32(x0_i.dmin);
+        let d1 = y_i.d * fp16_to_fp32(x1_i.d);
+        let dmin1 = y_i.d * fp16_to_fp32(x1_i.dmin);
+
+        // Calculate min correction using bsums
+        let q8sums = vpaddq_s16(
+            vld1q_s16(y_i.bsums.as_ptr()),
+            vld1q_s16(y_i.bsums.as_ptr().add(8)),
+        );
+
+        // Decode scales and mins for x0
+        let mut utmp0 = [0u32; 4];
+        std::ptr::copy_nonoverlapping(
+            x0_i.scales.as_ptr(),
+            utmp0.as_mut_ptr() as *mut u8,
+            12,
+        );
+        utmp0[3] =
+            ((utmp0[2] >> 4) & KMASK2) | (((utmp0[1] >> 6) & KMASK3) << 4);
+        let uaux0 = utmp0[1] & KMASK1;
+        utmp0[1] = (utmp0[2] & KMASK2) | (((utmp0[0] >> 6) & KMASK3) << 4);
+        utmp0[2] = uaux0;
+        utmp0[0] &= KMASK1;
+        let mins8_0 = vld1_u8((utmp0.as_ptr() as *const u8).add(8));
+        let mins0 = vreinterpretq_s16_u16(vmovl_u8(mins8_0));
+        let prod0 = vaddq_s32(
+            vmull_s16(vget_low_s16(q8sums), vget_low_s16(mins0)),
+            vmull_s16(vget_high_s16(q8sums), vget_high_s16(mins0)),
+        );
+        let sumi_mins0 = vaddvq_s32(prod0);
+
+        // Decode scales and mins for x1
+        let mut utmp1 = [0u32; 4];
+        std::ptr::copy_nonoverlapping(
+            x1_i.scales.as_ptr(),
+            utmp1.as_mut_ptr() as *mut u8,
+            12,
+        );
+        utmp1[3] =
+            ((utmp1[2] >> 4) & KMASK2) | (((utmp1[1] >> 6) & KMASK3) << 4);
+        let uaux1 = utmp1[1] & KMASK1;
+        utmp1[1] = (utmp1[2] & KMASK2) | (((utmp1[0] >> 6) & KMASK3) << 4);
+        utmp1[2] = uaux1;
+        utmp1[0] &= KMASK1;
+        let mins8_1 = vld1_u8((utmp1.as_ptr() as *const u8).add(8));
+        let mins1 = vreinterpretq_s16_u16(vmovl_u8(mins8_1));
+        let prod1 = vaddq_s32(
+            vmull_s16(vget_low_s16(q8sums), vget_low_s16(mins1)),
+            vmull_s16(vget_high_s16(q8sums), vget_high_s16(mins1)),
+        );
+        let sumi_mins1 = vaddvq_s32(prod1);
+
+        // scales pointer increments through 8 values
+        let mut scales0 = utmp0.as_ptr() as *const u8;
+        let mut scales1 = utmp1.as_ptr() as *const u8;
+
+        let mut q5_0 = x0_i.qs.as_ptr();
+        let mut q5_1 = x1_i.qs.as_ptr();
+        let qh0 = x0_i.qh.as_ptr();
+        let qh1 = x1_i.qh.as_ptr();
+        let mut q8 = y_i.qs.as_ptr();
+
+        let mut qhbits0 = vld1q_u8_x2(qh0);
+        let mut qhbits1 = vld1q_u8_x2(qh1);
+
+        let mut sumi0 = 0i32;
+        let mut sumi1 = 0i32;
+
+        // QK_K/64 = 4 iterations, each processes 64 Q5 values and 64 Q8 values
+        for _ in 0..(QK_K / 64) {
+            let q5bits0 = vld1q_u8_x2(q5_0);
+            let q5bits1 = vld1q_u8_x2(q5_1);
+            q5_0 = q5_0.add(32);
+            q5_1 = q5_1.add(32);
+            let q8bytes = vld1q_s8_x4(q8);
+            q8 = q8.add(64);
+
+            // Extract high bits for row 0
+            let q5h0_0 = vshlq_n_u8(vandq_u8(mone, qhbits0.0), 4);
+            let q5h0_1 = vshlq_n_u8(vandq_u8(mone, qhbits0.1), 4);
+            let q5h0_2 = vshlq_n_u8(vandq_u8(mtwo, qhbits0.0), 3);
+            let q5h0_3 = vshlq_n_u8(vandq_u8(mtwo, qhbits0.1), 3);
+
+            // Extract high bits for row 1
+            let q5h1_0 = vshlq_n_u8(vandq_u8(mone, qhbits1.0), 4);
+            let q5h1_1 = vshlq_n_u8(vandq_u8(mone, qhbits1.1), 4);
+            let q5h1_2 = vshlq_n_u8(vandq_u8(mtwo, qhbits1.0), 3);
+            let q5h1_3 = vshlq_n_u8(vandq_u8(mtwo, qhbits1.1), 3);
+
+            // Shift qhbits right by 2 for next iteration
+            qhbits0.0 = vshrq_n_u8(qhbits0.0, 2);
+            qhbits0.1 = vshrq_n_u8(qhbits0.1, 2);
+            qhbits1.0 = vshrq_n_u8(qhbits1.0, 2);
+            qhbits1.1 = vshrq_n_u8(qhbits1.1, 2);
+
+            // Combine low nibbles with high bits for row 0
+            let q5bytes0_0 =
+                vreinterpretq_s8_u8(vorrq_u8(vandq_u8(q5bits0.0, m4b), q5h0_0));
+            let q5bytes0_1 =
+                vreinterpretq_s8_u8(vorrq_u8(vandq_u8(q5bits0.1, m4b), q5h0_1));
+            let q5bytes0_2 =
+                vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(q5bits0.0, 4), q5h0_2));
+            let q5bytes0_3 =
+                vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(q5bits0.1, 4), q5h0_3));
+
+            // Combine low nibbles with high bits for row 1
+            let q5bytes1_0 =
+                vreinterpretq_s8_u8(vorrq_u8(vandq_u8(q5bits1.0, m4b), q5h1_0));
+            let q5bytes1_1 =
+                vreinterpretq_s8_u8(vorrq_u8(vandq_u8(q5bits1.1, m4b), q5h1_1));
+            let q5bytes1_2 =
+                vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(q5bits1.0, 4), q5h1_2));
+            let q5bytes1_3 =
+                vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(q5bits1.1, 4), q5h1_3));
+
+            // Chained SDOT for row 0
+            let scale0_0 = *scales0;
+            let scale0_1 = *scales0.add(1);
+            scales0 = scales0.add(2);
+            sumi0 += vaddvq_s32(vdotq_s32(
+                vdotq_s32(mzero, q5bytes0_0, q8bytes.0),
+                q5bytes0_1,
+                q8bytes.1,
+            )) * scale0_0 as i32;
+            sumi0 += vaddvq_s32(vdotq_s32(
+                vdotq_s32(mzero, q5bytes0_2, q8bytes.2),
+                q5bytes0_3,
+                q8bytes.3,
+            )) * scale0_1 as i32;
+
+            // Chained SDOT for row 1
+            let scale1_0 = *scales1;
+            let scale1_1 = *scales1.add(1);
+            scales1 = scales1.add(2);
+            sumi1 += vaddvq_s32(vdotq_s32(
+                vdotq_s32(mzero, q5bytes1_0, q8bytes.0),
+                q5bytes1_1,
+                q8bytes.1,
+            )) * scale1_0 as i32;
+            sumi1 += vaddvq_s32(vdotq_s32(
+                vdotq_s32(mzero, q5bytes1_2, q8bytes.2),
+                q5bytes1_3,
+                q8bytes.3,
+            )) * scale1_1 as i32;
+        }
+
+        sum0 += d0 * sumi0 as f32 - dmin0 * sumi_mins0 as f32;
+        sum1 += d1 * sumi1 as f32 - dmin1 * sumi_mins1 as f32;
+    }
+
+    (sum0, sum1)
+}
+
 #[cfg(target_arch = "aarch64")]
 pub fn vec_dot_iq4_xs_q8_k(x: &[BlockIQ4XS], y: &[BlockQ8_K]) -> f32 {
     unsafe { vec_dot_iq4_xs_q8_k_neon(x, y) }
 }
 
-/// Raw pointer interface for GEMV (zero-overhead, like llama.cpp)
+/// Raw pointer interface for GEMV (zero-overhead)
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon,dotprod")]
 pub unsafe fn vec_dot_iq4_xs_q8_k_raw(
