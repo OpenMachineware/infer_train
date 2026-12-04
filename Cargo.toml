@@ -67,6 +67,10 @@ path = "tools/gemv_thread_test.rs"
 name = "gemv_test"
 path = "tools/gemv_test.rs"
 
+[[bin]]
+name = "check_quant_type"
+path = "tools/check_quant_type.rs"
+
 [features]
 default = []
 metal = []
@@ -183,6 +187,34 @@ path = "tools/iq4xs_test.rs"
 [[bin]]
 name = "gemm_compare"
 path = "tools/gemm_compare.rs"
+
+[[bin]]
+name = "gemm_schedule_compare"
+path = "tools/gemm_schedule_compare.rs"
+
+[[bin]]
+name = "gemm_correctness"
+path = "tools/gemm_correctness.rs"
+
+[[bin]]
+name = "vec_dot_perf"
+path = "tools/vec_dot_perf.rs"
+
+[[bin]]
+name = "gemm_bandwidth"
+path = "tools/gemm_bandwidth.rs"
+
+[[bin]]
+name = "gemm_graph_bench"
+path = "tools/gemm_graph_bench.rs"
+
+[[bin]]
+name = "gate_up_overhead"
+path = "tools/gate_up_overhead.rs"
+
+[[bin]]
+name = "prefill_gem_overhead"
+path = "tools/prefill_gem_overhead.rs"
 
 [[bin]]
 name = "down_proj_verify"
@@ -330,3 +362,7 @@ path = "tools/q8_0_compare.rs"
 [[bin]]
 name = "flash_attn_kv_test"
 path = "tools/flash_attn_kv_test.rs"
+
+[[bin]]
+name = "prefill_breakdown"
+path = "tools/prefill_breakdown.rs"

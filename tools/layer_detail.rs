@@ -12,6 +12,8 @@ use infer_train::tokenizer::create_tokenizer;
 struct Args {
     #[arg(short, long)]
     model: String,
+    #[arg(short, long, default_value = "0")]
+    prefill: usize,
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -26,16 +28,26 @@ fn main() {
         .expect("Failed to load model");
 
     let mut executor = ForwardExecutor::new_with_threads(model, 8, 8);
+
+    // Prefill if requested
+    if args.prefill > 0 {
+        let prompt: Vec<u32> = (0..args.prefill).map(|_| 1).collect();
+        executor.forward_batch(&prompt).expect("Prefill failed");
+    }
+
     executor.enable_timing();
 
-    // Run 10 steps
+    // Run 10 decode steps
     for step in 0..10 {
         let _ = executor.forward(step as u32).expect("Forward failed");
     }
 
     // Check per-operation timing
     if let Some(ref timing) = executor.timing() {
-        println!("=== Per-Operation Timing (10 steps) ===");
+        println!(
+            "=== Per-Operation Timing (KV len={} + 10 decode) ===",
+            args.prefill
+        );
         for (name, op) in &timing.ops {
             if name.starts_with("gemv")
                 || name.starts_with("output")

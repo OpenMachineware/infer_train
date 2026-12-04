@@ -1,100 +1,153 @@
-// Compare mul_mat_q5_k vs mul_mat_q5_k_parallel_safe performance
-use infer_train::backend::arm::gemm;
-use infer_train::types::{BlockQ5_K, BlockQ8_K, QK_K};
+// Compare single GEMM operation performance
+use clap::Parser;
 use std::time::Instant;
 
+#[cfg(target_arch = "aarch64")]
+use infer_train::backend::arm::gemm::{
+    mul_mat_q5_k, mul_mat_q5_k_parallel_safe,
+};
+#[cfg(target_arch = "aarch64")]
+use infer_train::types::{BlockQ8_K, QK_K};
+
+#[derive(Parser)]
+struct Args {
+    #[arg(long, default_value = "4864")]
+    rows: usize,
+    #[arg(long, default_value = "1536")]
+    cols: usize,
+    #[arg(long, default_value = "512")]
+    batch: usize,
+    #[arg(long, default_value = "8")]
+    threads: usize,
+}
+
+#[cfg(target_arch = "aarch64")]
 fn main() {
-    let hidden_size = 1536;
-    let intermediate_size = 8960;
-    let n_tokens = 512;
-    let n_threads = 8;
+    let args = Args::parse();
 
-    let nb_intermediate = intermediate_size / QK_K;
+    let rows = args.rows;
+    let cols = args.cols;
+    let batch = args.batch;
+    let n_threads = args.threads;
+    let nb = cols / QK_K;
 
-    println!("GEMM comparison for down_proj dimensions:");
-    println!(
-        "  hidden_size: {}, intermediate_size: {}",
-        hidden_size, intermediate_size
-    );
-    println!("  n_tokens: {}, n_threads: {}", n_tokens, n_threads);
+    println!("=== Single GEMM Performance ===");
+    println!("Shape: {}x{} x {}x{}", rows, cols, cols, batch);
+    println!("Threads: {}", n_threads);
 
-    // Down weight: hidden_size x intermediate_size
-    let down_weight =
-        vec![
-            0u8;
-            hidden_size * nb_intermediate * std::mem::size_of::<BlockQ5_K>()
-        ];
+    // Create fake weights (Q5_K)
+    // Q5_K block size: 176 bytes (see BlockQ5_K)
+    const Q5_K_BLOCK_SIZE: usize = 176;
+    let weight_size = rows * nb * Q5_K_BLOCK_SIZE;
+    let mut weight_data = vec![0u8; weight_size];
 
-    // Q8_K input (already quantized)
-    let input_q8k = vec![
-        BlockQ8_K { d: 0.0, qs: [0i8; 256], bsums: [0i16; 16] };
-        n_tokens * nb_intermediate
-    ];
+    // Initialize with non-zero pattern
+    for (i, b) in weight_data.iter_mut().enumerate() {
+        *b = ((i * 7 + 13) % 256) as u8;
+    }
 
-    // Output
-    let mut output = vec![0.0f32; n_tokens * hidden_size];
+    // Create fake input (Q8_K)
+    let input_size = batch * nb;
+    let mut input: Vec<BlockQ8_K> = (0..input_size)
+        .map(|i| BlockQ8_K {
+            d: 1.0,
+            qs: core::array::from_fn(|j| ((i * 17 + j * 3 + 5) % 256) as i8),
+            bsums: core::array::from_fn(|j| ((i + j) % 100) as i16),
+        })
+        .collect();
+
+    // Create output buffer
+    let mut output = vec![0.0f32; batch * rows];
 
     // Warmup
-    for _ in 0..5 {
-        let _ = gemm::mul_mat_q5_k(
-            &down_weight,
+    for _ in 0..3 {
+        mul_mat_q5_k(
+            &weight_data,
             0,
-            &input_q8k,
+            &input,
             &mut output,
-            hidden_size,
-            intermediate_size,
-            n_tokens,
+            rows,
+            cols,
+            batch,
             n_threads,
-        );
-        let _ = gemm::mul_mat_q5_k_parallel_safe(
-            &down_weight,
-            0,
-            &input_q8k,
-            &mut output,
-            hidden_size,
-            intermediate_size,
-            n_tokens,
-            n_threads,
-        );
+        )
+        .unwrap();
     }
 
-    // Benchmark mul_mat_q5_k
-    let iterations = 20;
-    let start = Instant::now();
+    // Benchmark
+    let iterations = 10;
+    let mut total_us = 0u64;
+
     for _ in 0..iterations {
-        let _ = gemm::mul_mat_q5_k(
-            &down_weight,
+        let start = Instant::now();
+        mul_mat_q5_k(
+            &weight_data,
             0,
-            &input_q8k,
+            &input,
             &mut output,
-            hidden_size,
-            intermediate_size,
-            n_tokens,
+            rows,
+            cols,
+            batch,
             n_threads,
-        );
+        )
+        .unwrap();
+        total_us += start.elapsed().as_micros() as u64;
     }
-    let time_q5k =
-        start.elapsed().as_nanos() as f64 / iterations as f64 / 1_000_000.0;
 
-    // Benchmark mul_mat_q5_k_parallel_safe
-    let start = Instant::now();
+    let avg_ms = total_us as f64 / iterations as f64 / 1000.0;
+    let gflops =
+        (2.0 * rows as f64 * cols as f64 * batch as f64) / (avg_ms * 1e6);
+
+    println!("\nmul_mat_q5_k:");
+    println!("  Avg time: {:.2} ms", avg_ms);
+    println!("  Throughput: {:.2} GFLOPS", gflops);
+
+    // Also test parallel_safe version
+    let mut output2 = vec![0.0f32; batch * rows];
+
+    for _ in 0..3 {
+        mul_mat_q5_k_parallel_safe(
+            &weight_data,
+            0,
+            &input,
+            &mut output2,
+            rows,
+            cols,
+            batch,
+            n_threads,
+        )
+        .unwrap();
+    }
+
+    let mut total_us2 = 0u64;
     for _ in 0..iterations {
-        let _ = gemm::mul_mat_q5_k_parallel_safe(
-            &down_weight,
+        let start = Instant::now();
+        mul_mat_q5_k_parallel_safe(
+            &weight_data,
             0,
-            &input_q8k,
-            &mut output,
-            hidden_size,
-            intermediate_size,
-            n_tokens,
+            &input,
+            &mut output2,
+            rows,
+            cols,
+            batch,
             n_threads,
-        );
+        )
+        .unwrap();
+        total_us2 += start.elapsed().as_micros() as u64;
     }
-    let time_parallel_safe =
-        start.elapsed().as_nanos() as f64 / iterations as f64 / 1_000_000.0;
 
-    println!("\nGEMM only (Q8_K input, no quantization):");
-    println!("  mul_mat_q5_k:            {:.2} ms", time_q5k);
-    println!("  mul_mat_q5_k_parallel_safe: {:.2} ms", time_parallel_safe);
-    println!("  Speedup: {:.2}x", time_q5k / time_parallel_safe);
+    let avg_ms2 = total_us2 as f64 / iterations as f64 / 1000.0;
+    let gflops2 =
+        (2.0 * rows as f64 * cols as f64 * batch as f64) / (avg_ms2 * 1e6);
+
+    println!("\nmul_mat_q5_k_parallel_safe:");
+    println!("  Avg time: {:.2} ms", avg_ms2);
+    println!("  Throughput: {:.2} GFLOPS", gflops2);
+
+    println!("\nRatio: {:.2}x", avg_ms / avg_ms2);
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn main() {
+    println!("This benchmark only runs on aarch64");
 }
