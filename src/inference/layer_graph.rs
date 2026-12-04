@@ -2,7 +2,7 @@
 // Copyright 2026 Jia Liu
 
 // Layer-level GEMV graph execution for reduced synchronization overhead
-// Inspired by llama.cpp's ggml_compute_graph approach
+// Inspired by 参考实现's ggml_compute_graph approach
 
 use crate::backend::arm::gemv::GemvOp;
 use crate::backend::thread_pool::parallel_stealing_raw;

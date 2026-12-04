@@ -3,7 +3,7 @@
 
 // SPM (SentencePiece) Tokenizer implementation
 //
-// Following llama.cpp's approach:
+// Following 参考实现's approach:
 // 1. Use trie structure for fast token lookup
 // 2. Use scores for priority (lower = higher priority)
 // 3. Support byte fallback for unknown characters

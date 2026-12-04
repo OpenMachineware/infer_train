@@ -1492,7 +1492,7 @@ impl ForwardExecutor {
         let ffn_quant_format = self.quant_buf_batch.active;
 
         // Batch Gate/Up projections - single synchronization using graph execution
-        // CRITICAL: Both GEMMs share one thread pool sync, matching llama.cpp's graph pattern
+        // CRITICAL: Both GEMMs share one thread pool sync, matching 参考实现's graph pattern
         let t_gate_up = std::time::Instant::now();
 
         self.linear_gemm_batch_graph(

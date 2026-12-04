@@ -94,7 +94,7 @@ pub struct BlockQ5_K {
 }
 
 // Q6_K super-block: 256 values in 210 bytes
-// Memory layout MUST match llama.cpp exactly:
+// Memory layout MUST match 参考实现 exactly:
 // offset 0: ql (128 x u8) - low bits
 // offset 128: qh (64 x u8) - high bits
 // offset 192: scales (16 x i8) - per-block scales
@@ -129,7 +129,7 @@ pub struct BlockIQ4XS {
 }
 
 // ============================================================================
-// Repacked block formats for interleaved GEMV (llama.cpp style)
+// Repacked block formats for interleaved GEMV (参考实现 style)
 // These pack multiple blocks together for cache-efficient GEMV
 // ============================================================================
 

@@ -2,7 +2,7 @@
 // Copyright 2026 Jia Liu
 
 // High-performance parallel execution for CPU inference
-// Based on llama.cpp's thread allocation strategy
+// Based on 参考实现's thread allocation strategy
 
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -14,7 +14,7 @@ fn num_cpus() -> usize {
 }
 
 /// Get number of performance cores on Apple Silicon
-/// Uses hw.perflevel0.physicalcpu sysctl (same as llama.cpp)
+/// Uses hw.perflevel0.physicalcpu sysctl (same as 参考实现)
 #[cfg(target_os = "macos")]
 fn num_perf_cores() -> Option<usize> {
     use std::ffi::CStr;
@@ -40,7 +40,7 @@ fn num_perf_cores() -> Option<usize> {
 }
 
 /// Get optimal thread count for inference
-/// Matches llama.cpp's strategy:
+/// Matches 参考实现's strategy:
 /// - If user sets INFER_N_THREADS, use that
 /// - On Apple Silicon, use number of performance cores (hw.perflevel0.physicalcpu)
 /// - Otherwise, use half of logical cores (default fallback)
@@ -52,7 +52,7 @@ pub fn optimal_threads() -> usize {
     }
 
     // On Apple Silicon, use performance cores only
-    // This matches llama.cpp's behavior and avoids memory bandwidth contention
+    // This matches 参考实现's behavior and avoids memory bandwidth contention
     if let Some(n) = num_perf_cores() {
         return n;
     }
@@ -62,7 +62,7 @@ pub fn optimal_threads() -> usize {
     if total <= 4 { total } else { total / 2 }
 }
 
-/// GEMV/GEMM thread allocation strategy (llama.cpp style)
+/// GEMV/GEMM thread allocation strategy (参考实现 style)
 /// Returns (n_threads, chunk_size, parallelize_rows)
 ///
 /// # Arguments
@@ -75,7 +75,7 @@ pub fn optimal_threads() -> usize {
 /// * `chunk_size` - Size of each work chunk
 /// * `parallelize_rows` - If true, parallelize across output dimension
 ///
-/// Based on llama.cpp's ggml_compute_forward_mul_mat strategy:
+/// Based on 参考实现's ggml_compute_forward_mul_mat strategy:
 /// - nr0 > nr1: parallelize rows (decode: single token, many outputs)
 /// - nr1 > nr0: parallelize batch (prefill: many tokens, few outputs)
 /// - chunk_size adaptive: 64 for small dimension, 16 for large dimension
@@ -93,7 +93,7 @@ pub fn gemv_thread_strategy(
     let parallelize_rows = nr0 > nr1;
 
     // Choose chunk size based on dimension size
-    // llama.cpp: if nr0 == 1 || nr1 == 1, use chunk_size = 64
+    // 参考实现: if nr0 == 1 || nr1 == 1, use chunk_size = 64
     let chunk_size = if nr0 == 1 || nr1 == 1 { 64 } else { 16 };
 
     // Calculate number of chunks
@@ -108,14 +108,14 @@ pub fn gemv_thread_strategy(
     // Using all 16 threads causes cache thrashing and is slower
     let effective_max_threads = if nr1 == 1 {
         // Decode mode: limit to performance cores (4) or n_chunks, whichever is smaller
-        // This matches llama.cpp's behavior for small models
+        // This matches 参考实现's behavior for small models
         max_threads.min(4).min(n_chunks)
     } else {
         // Prefill mode: use all threads
         max_threads
     };
 
-    // llama.cpp: if n_chunks < nth * 4, re-chunk by thread
+    // 参考实现: if n_chunks < nth * 4, re-chunk by thread
     // This ensures enough work for work stealing
     let n_threads = if n_chunks < effective_max_threads * 4 {
         // Not enough chunks, reduce threads
@@ -146,7 +146,7 @@ struct PoolState {
     use_fixed: AtomicBool, // If true, use fixed distribution instead of work stealing
 }
 
-/// Persistent thread pool (llama.cpp style)
+/// Persistent thread pool (参考实现 style)
 pub struct ThreadPool {
     n_threads: usize, // Total threads in pool
     threads: Vec<JoinHandle<()>>,
@@ -238,7 +238,7 @@ impl ThreadPool {
                             unsafe { work_fn(chunk, tid, work_data) };
                         }
                     } else {
-                        // Work stealing (llama.cpp style)
+                        // Work stealing (参考实现 style)
                         // Each thread starts from its own chunk to reduce initial contention
                         let mut current_chunk = tid; // Start from own thread ID
                         while current_chunk < n_chunks {
@@ -267,7 +267,7 @@ impl ThreadPool {
     }
 
     /// Execute work in parallel with specified max threads
-    /// Uses fixed distribution when n_chunks < max_threads * 4 (llama.cpp strategy)
+    /// Uses fixed distribution when n_chunks < max_threads * 4 (参考实现 strategy)
     pub unsafe fn execute_with_max(
         &self,
         n_chunks: usize,
@@ -296,7 +296,7 @@ impl ThreadPool {
         let cur_gen = self.state.generation.load(Ordering::Relaxed);
         let new_gen = cur_gen.wrapping_add(1);
 
-        // llama.cpp: use fixed distribution when n_chunks < nth * 4
+        // 参考实现: use fixed distribution when n_chunks < nth * 4
         // This avoids atomic overhead when there are too few chunks
         let use_fixed = n_chunks < max_threads * 4;
 
@@ -322,7 +322,7 @@ impl ThreadPool {
         self.state.wait_cvar.notify_all();
 
         // Main thread works too (tid = 0) if max_threads >= 1
-        // llama.cpp optimization: each thread starts from its own chunk to reduce
+        // 参考实现 optimization: each thread starts from its own chunk to reduce
         // initial cache contention
         if max_threads >= 1 {
             if use_fixed {
@@ -356,7 +356,7 @@ impl ThreadPool {
             self.state.done.store(true, Ordering::Release);
         }
 
-        // Spin wait for completion (like llama.cpp) - avoid mutex/condvar overhead
+        // Spin wait for completion (like 参考实现) - avoid mutex/condvar overhead
         while !self.state.done.load(Ordering::Acquire) {
             std::hint::spin_loop();
         }
@@ -562,7 +562,7 @@ impl GraphExecutor {
 
         // Multi-threaded: use scoped threads with barrier
         // Each thread executes the same operation sequence, synchronized by barrier
-        // This matches llama.cpp's graph execution pattern
+        // This matches 参考实现's graph execution pattern
         execute_graph_with_barrier(ops, self.n_threads, &self.barrier);
     }
 

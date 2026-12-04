@@ -7,7 +7,7 @@
 use crate::types::{BlockQ4_K, BlockQ5_K, BlockQ6_K, BlockQ8_K, QK_K};
 use std::alloc::{Layout, alloc, dealloc};
 
-/// Tile dimensions matching llama.cpp's tiled implementation
+/// Tile dimensions matching 参考实现's tiled implementation
 pub const TILE_K: usize = 256; // K dimension tile (one QK_K block)
 pub const TILE_ROWS: usize = 256; // Max rows in accumulator window
 pub const MICRO: usize = 16; // Microtile edge
@@ -128,40 +128,22 @@ pub unsafe fn gemm_q5k_tiled(
             // Clear accumulator for this tile
             workspace.clear_acc(n_src0, n_src1);
 
-            // Process K dimension in 256-element tiles
-            // Accumulate into workspace buffer (stays in L2 cache)
-            for kblk in 0..nb {
-                // Process microtiles
-                for ir0 in (0..n_src0).step_by(MICRO) {
-                    let ir0_end = (ir0 + MICRO).min(n_src0);
-                    let n0 = ir0_end - ir0;
+            // Compute all K blocks at once (vec_dot handles full K dimension)
+            // Process rows in the tile
+            for r in 0..n_src0 {
+                let row_ptr = weight_ptr.add((iir0 + r) * row_stride);
 
-                    for ir1 in (0..n_src1).step_by(MICRO) {
-                        let ir1_end = (ir1 + MICRO).min(n_src1);
-                        let n1 = ir1_end - ir1;
+                for t in 0..n_src1 {
+                    let in_ptr = input_ptr.add(
+                        (iir1 + t) * nb * std::mem::size_of::<BlockQ8_K>(),
+                    );
 
-                        // Compute microtile
-                        let base_row = iir0 + ir0;
-                        let base_token = iir1 + ir1;
+                    // vec_dot processes all K blocks at once
+                    let result = vec_dot_q5_k_q8_k_raw(row_ptr, in_ptr, nb);
 
-                        for r in 0..n0 {
-                            let row_ptr =
-                                weight_ptr.add((base_row + r) * row_stride);
-                            for t in 0..n1 {
-                                let in_ptr = input_ptr.add(
-                                    (base_token + t)
-                                        * nb
-                                        * std::mem::size_of::<BlockQ8_K>(),
-                                );
-                                let result =
-                                    vec_dot_q5_k_q8_k_raw(row_ptr, in_ptr, nb);
-
-                                // Accumulate to workspace buffer
-                                let acc_idx = (ir0 + r) * TILE_ROWS + (ir1 + t);
-                                workspace.acc[acc_idx] += result;
-                            }
-                        }
-                    }
+                    // Store to accumulator
+                    let acc_idx = r * TILE_ROWS + t;
+                    workspace.acc[acc_idx] = result;
                 }
             }
 
@@ -211,34 +193,17 @@ pub unsafe fn gemm_q4k_tiled(
 
             workspace.clear_acc(n_src0, n_src1);
 
-            for kblk in 0..nb {
-                for ir0 in (0..n_src0).step_by(MICRO) {
-                    let ir0_end = (ir0 + MICRO).min(n_src0);
-                    let n0 = ir0_end - ir0;
+            // Compute all K blocks at once
+            for r in 0..n_src0 {
+                let row_ptr = weight_ptr.add((iir0 + r) * row_stride);
 
-                    for ir1 in (0..n_src1).step_by(MICRO) {
-                        let ir1_end = (ir1 + MICRO).min(n_src1);
-                        let n1 = ir1_end - ir1;
-
-                        let base_row = iir0 + ir0;
-                        let base_token = iir1 + ir1;
-
-                        for r in 0..n0 {
-                            let row_ptr =
-                                weight_ptr.add((base_row + r) * row_stride);
-                            for t in 0..n1 {
-                                let in_ptr = input_ptr.add(
-                                    (base_token + t)
-                                        * nb
-                                        * std::mem::size_of::<BlockQ8_K>(),
-                                );
-                                let result =
-                                    vec_dot_q4_k_q8_k_raw(row_ptr, in_ptr, nb);
-                                let acc_idx = (ir0 + r) * TILE_ROWS + (ir1 + t);
-                                workspace.acc[acc_idx] += result;
-                            }
-                        }
-                    }
+                for t in 0..n_src1 {
+                    let in_ptr = input_ptr.add(
+                        (iir1 + t) * nb * std::mem::size_of::<BlockQ8_K>(),
+                    );
+                    let result = vec_dot_q4_k_q8_k_raw(row_ptr, in_ptr, nb);
+                    let acc_idx = r * TILE_ROWS + t;
+                    workspace.acc[acc_idx] = result;
                 }
             }
 
@@ -287,34 +252,17 @@ pub unsafe fn gemm_q6k_tiled(
 
             workspace.clear_acc(n_src0, n_src1);
 
-            for kblk in 0..nb {
-                for ir0 in (0..n_src0).step_by(MICRO) {
-                    let ir0_end = (ir0 + MICRO).min(n_src0);
-                    let n0 = ir0_end - ir0;
+            // Compute all K blocks at once
+            for r in 0..n_src0 {
+                let row_ptr = weight_ptr.add((iir0 + r) * row_stride);
 
-                    for ir1 in (0..n_src1).step_by(MICRO) {
-                        let ir1_end = (ir1 + MICRO).min(n_src1);
-                        let n1 = ir1_end - ir1;
-
-                        let base_row = iir0 + ir0;
-                        let base_token = iir1 + ir1;
-
-                        for r in 0..n0 {
-                            let row_ptr =
-                                weight_ptr.add((base_row + r) * row_stride);
-                            for t in 0..n1 {
-                                let in_ptr = input_ptr.add(
-                                    (base_token + t)
-                                        * nb
-                                        * std::mem::size_of::<BlockQ8_K>(),
-                                );
-                                let result =
-                                    vec_dot_q6_k_q8_k_raw(row_ptr, in_ptr, nb);
-                                let acc_idx = (ir0 + r) * TILE_ROWS + (ir1 + t);
-                                workspace.acc[acc_idx] += result;
-                            }
-                        }
-                    }
+                for t in 0..n_src1 {
+                    let in_ptr = input_ptr.add(
+                        (iir1 + t) * nb * std::mem::size_of::<BlockQ8_K>(),
+                    );
+                    let result = vec_dot_q6_k_q8_k_raw(row_ptr, in_ptr, nb);
+                    let acc_idx = r * TILE_ROWS + t;
+                    workspace.acc[acc_idx] = result;
                 }
             }
 

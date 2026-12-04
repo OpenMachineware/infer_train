@@ -3,7 +3,7 @@
 
 //! Compute arena for zero-allocation inference
 //!
-//! Based on llama.cpp's `ggml_cplan.work_data` design:
+//! Based on 参考实现's `ggml_cplan.work_data` design:
 //! - Pre-allocate a single buffer at model load time
 //! - Reset before each forward pass
 //! - All temporary allocations reuse the same memory

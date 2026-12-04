@@ -3,7 +3,7 @@
 
 // BPE Tokenizer implementation
 //
-// Following llama.cpp's approach:
+// Following 参考实现's approach:
 // 1. Pre-tokenize using hand-written character matching (no regex library)
 // 2. Apply BPE merges using priority queue
 // 3. Handle GPT-2 style encoding: Ġ (U+0120) for leading space
@@ -30,7 +30,7 @@ impl BpeTokenizer {
     }
 
     // Split text into fragments, extracting special tokens first
-    // This follows llama.cpp's tokenizer_st_partition approach
+    // This follows 参考实现's tokenizer_st_partition approach
     fn split_special_tokens(&self, text: &str) -> Vec<Fragment> {
         let mut fragments = vec![Fragment::Text(text.to_string())];
 
@@ -75,7 +75,7 @@ impl BpeTokenizer {
     }
 
     // Pre-tokenize text into initial chunks
-    // Following llama.cpp's llama_tokenize approach
+    // Following 参考实现's llama_tokenize approach
     // GPT-2 style: convert leading space to Ġ (U+0120)
     fn pre_tokenize(&self, text: &str) -> Vec<String> {
         // First, split by special tokens
