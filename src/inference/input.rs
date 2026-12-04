@@ -116,6 +116,7 @@ pub fn quantize_input_to(
 }
 
 /// Batch quantize input: [n_tokens * hidden_size] -> QuantizedInputBatch
+/// Uses parallel quantization for better prefill performance
 pub fn quantize_input_batch(
     input: &[f32],
     hidden_size: usize,
@@ -127,12 +128,48 @@ pub fn quantize_input_batch(
         QuantType::Q4_0 | QuantType::Q5_0 | QuantType::Q8_0 => {
             quant_buf.resize(n_tokens, hidden_size, QuantFormat::Q8_0);
             let nb_per_token = (hidden_size + QK8_0 - 1) / QK8_0;
-            for token_idx in 0..n_tokens {
-                let in_start = token_idx * hidden_size;
-                let out_start = token_idx * nb_per_token;
-                quant::quantize_q8_0(
-                    &input[in_start..in_start + hidden_size],
-                    &mut quant_buf.q8_0[out_start..out_start + nb_per_token],
+
+            // Parallel quantization using thread pool
+            #[repr(C)]
+            struct QuantWork {
+                input_ptr: usize,
+                buf_ptr: usize,
+                hidden_size: usize,
+                nb_per_token: usize,
+            }
+
+            unsafe fn quant_work_fn(
+                token_idx: usize,
+                _tid: usize,
+                data: *const u8,
+            ) {
+                let work = &*(data as *const QuantWork);
+                let in_start = token_idx * work.hidden_size;
+                let out_start = token_idx * work.nb_per_token;
+                let input_slice = std::slice::from_raw_parts(
+                    (work.input_ptr as *const f32).add(in_start),
+                    work.hidden_size,
+                );
+                let buf_slice = std::slice::from_raw_parts_mut(
+                    (work.buf_ptr as *mut BlockQ8_0).add(out_start),
+                    work.nb_per_token,
+                );
+                quant::quantize_q8_0(input_slice, buf_slice);
+            }
+
+            let work = QuantWork {
+                input_ptr: input.as_ptr() as usize,
+                buf_ptr: quant_buf.q8_0.as_mut_ptr() as usize,
+                hidden_size,
+                nb_per_token,
+            };
+
+            unsafe {
+                crate::backend::thread_pool::parallel_stealing_raw(
+                    n_tokens,
+                    crate::backend::thread_pool::optimal_threads(),
+                    quant_work_fn,
+                    &work as *const _ as *const u8,
                 );
             }
             Ok(QuantFormat::Q8_0)
@@ -144,12 +181,48 @@ pub fn quantize_input_batch(
         | QuantType::IQ4_XS => {
             quant_buf.resize(n_tokens, hidden_size, QuantFormat::Q8_K);
             let nb_per_token = (hidden_size + QK_K - 1) / QK_K;
-            for token_idx in 0..n_tokens {
-                let in_start = token_idx * hidden_size;
-                let out_start = token_idx * nb_per_token;
-                quant::quantize_q8_k(
-                    &input[in_start..in_start + hidden_size],
-                    &mut quant_buf.q8_k[out_start..out_start + nb_per_token],
+
+            // Parallel quantization using thread pool
+            #[repr(C)]
+            struct QuantWork {
+                input_ptr: usize,
+                buf_ptr: usize,
+                hidden_size: usize,
+                nb_per_token: usize,
+            }
+
+            unsafe fn quant_work_fn(
+                token_idx: usize,
+                _tid: usize,
+                data: *const u8,
+            ) {
+                let work = &*(data as *const QuantWork);
+                let in_start = token_idx * work.hidden_size;
+                let out_start = token_idx * work.nb_per_token;
+                let input_slice = std::slice::from_raw_parts(
+                    (work.input_ptr as *const f32).add(in_start),
+                    work.hidden_size,
+                );
+                let buf_slice = std::slice::from_raw_parts_mut(
+                    (work.buf_ptr as *mut BlockQ8_K).add(out_start),
+                    work.nb_per_token,
+                );
+                quant::quantize_q8_k(input_slice, buf_slice);
+            }
+
+            let work = QuantWork {
+                input_ptr: input.as_ptr() as usize,
+                buf_ptr: quant_buf.q8_k.as_mut_ptr() as usize,
+                hidden_size,
+                nb_per_token,
+            };
+
+            unsafe {
+                crate::backend::thread_pool::parallel_stealing_raw(
+                    n_tokens,
+                    crate::backend::thread_pool::optimal_threads(),
+                    quant_work_fn,
+                    &work as *const _ as *const u8,
                 );
             }
             Ok(QuantFormat::Q8_K)
