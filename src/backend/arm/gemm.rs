@@ -113,9 +113,9 @@ pub fn mul_mat_q4_k(
         // - 2D decomposition: nchunk0 (out_features) x nchunk1 (n_tokens)
         // - accumulator in L2 cache for better throughput
 
-        // Dynamic chunk size: start at 256, reduce if not enough chunks
-        // Ensure enough chunks: nchunk0 * nchunk1 >= 4 * n_threads
-        let mut chunk_size = 256usize;
+        // Use fine-grained chunking (16) for better work stealing
+        // Matches llama.cpp's thread distribution strategy
+        let mut chunk_size = 16usize;
         let mut nchunk0 = (out_features + chunk_size - 1) / chunk_size;
         let mut nchunk1 = (n_tokens + chunk_size - 1) / chunk_size;
         while nchunk0 * nchunk1 < n_threads * 4 && chunk_size > 16 {
@@ -401,8 +401,8 @@ fn mul_mat_q5_k_original(
         }
     } else {
         // Standard path (batch > 16): 2D chunk processing
-        // Dynamic chunk size: start at 256, reduce if not enough chunks
-        let mut chunk_size = 256usize;
+        // Use fine-grained chunking for better work stealing
+        let mut chunk_size = 16usize;
         let mut nchunk0 = (out_features + chunk_size - 1) / chunk_size;
         let mut nchunk1 = (n_tokens + chunk_size - 1) / chunk_size;
         while nchunk0 * nchunk1 < n_threads * 4 && chunk_size > 16 {
@@ -585,8 +585,8 @@ pub fn mul_mat_q6_k(
         }
     } else {
         // Standard path (batch > 16): 2D chunk processing
-        // Dynamic chunk size: start at 256, reduce if not enough chunks
-        let mut chunk_size = 256usize;
+        // Use fine-grained chunking for better work stealing
+        let mut chunk_size = 16usize;
         let mut nchunk0 = (out_features + chunk_size - 1) / chunk_size;
         let mut nchunk1 = (n_tokens + chunk_size - 1) / chunk_size;
         while nchunk0 * nchunk1 < n_threads * 4 && chunk_size > 16 {
@@ -796,8 +796,8 @@ pub fn mul_mat_iq4_xs(
         }
     } else {
         // Standard path (batch > 16): 2D chunk processing
-        // Dynamic chunk size: start at 256, reduce if not enough chunks
-        let mut chunk_size = 256usize;
+        // Use fine-grained chunking for better work stealing
+        let mut chunk_size = 16usize;
         let mut nchunk0 = (out_features + chunk_size - 1) / chunk_size;
         let mut nchunk1 = (n_tokens + chunk_size - 1) / chunk_size;
         while nchunk0 * nchunk1 < n_threads * 4 && chunk_size > 16 {
@@ -1119,28 +1119,11 @@ pub fn mul_mat_q5_k_parallel_safe(
     }
 
     // Multi-threaded path with 2D chunk decomposition
-    let mut chunk_size = 256usize;
-    let mut nchunk0 = (out_features + chunk_size - 1) / chunk_size;
-    let mut nchunk1 = (n_tokens + chunk_size - 1) / chunk_size;
-
-    // Try smaller chunk sizes to get enough chunks
-    while nchunk0 * nchunk1 < n_threads * 4 && chunk_size > 16 {
-        chunk_size /= 2;
-        nchunk0 = (out_features + chunk_size - 1) / chunk_size;
-        nchunk1 = (n_tokens + chunk_size - 1) / chunk_size;
-    }
-
-    // No fallback - error if still not enough chunks
-    if nchunk0 * nchunk1 < n_threads {
-        return Err(format!(
-            "GEMM chunk decomposition failed: out_features={}, n_tokens={}, n_threads={}, got {} chunks (need >= {})",
-            out_features,
-            n_tokens,
-            n_threads,
-            nchunk0 * nchunk1,
-            n_threads
-        ));
-    }
+    // Use fine-grained chunking (16x16) for better work stealing
+    // This matches the chunk size used by reference implementations
+    let chunk_size = 16usize;
+    let nchunk0 = (out_features + chunk_size - 1) / chunk_size;
+    let nchunk1 = (n_tokens + chunk_size - 1) / chunk_size;
 
     let n_chunks = nchunk0 * nchunk1;
 
@@ -1331,7 +1314,7 @@ pub fn mul_mat_q4_k_parallel_safe(
     }
 
     // Multi-threaded path with 2D chunk decomposition
-    let mut chunk_size = 256usize;
+    let mut chunk_size = 16usize;
     let mut nchunk0 = (out_features + chunk_size - 1) / chunk_size;
     let mut nchunk1 = (n_tokens + chunk_size - 1) / chunk_size;
 
@@ -1507,7 +1490,7 @@ pub fn mul_mat_q6_k_parallel_safe(
     }
 
     // Multi-threaded path with 2D chunk decomposition
-    let mut chunk_size = 256usize;
+    let mut chunk_size = 16usize;
     let mut nchunk0 = (out_features + chunk_size - 1) / chunk_size;
     let mut nchunk1 = (n_tokens + chunk_size - 1) / chunk_size;
 
@@ -1669,7 +1652,7 @@ pub fn mul_mat_iq4_xs_parallel_safe(
     }
 
     // 2D chunk processing
-    let mut chunk_size = 256usize;
+    let mut chunk_size = 16usize;
     let mut nchunk0 = (out_features + chunk_size - 1) / chunk_size;
     let mut nchunk1 = (n_tokens + chunk_size - 1) / chunk_size;
     while nchunk0 * nchunk1 < n_threads * 4 && chunk_size > 16 {
@@ -1815,10 +1798,8 @@ impl GemmOp {
             }
         };
 
-        // Use larger chunk_size to reduce scheduling overhead
-        // Internal 16x16 block-tiling still ensures cache locality
-        // Match parallel_safe's dynamic chunk sizing
-        let mut chunk_size = 256usize;
+        // Use fine-grained chunking for better work stealing
+        let mut chunk_size = 16usize;
         let mut nchunk0 = (out_features + chunk_size - 1) / chunk_size;
         let mut nchunk1 = (n_tokens + chunk_size - 1) / chunk_size;
         // Ensure enough chunks for all threads
