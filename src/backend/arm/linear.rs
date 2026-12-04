@@ -668,3 +668,166 @@ pub fn linear_f32_batch(
 
     Ok(())
 }
+
+/// Fused linear layer with F32 input - quantizes and computes GEMM in one parallel dispatch
+/// Uses two-phase barrier to avoid redundant quantization
+/// Phase 1: Parallel quantization of all tokens
+/// Phase 2: Parallel GEMM computation
+pub fn linear_f32_batch_fused(
+    input: &[f32],
+    weight_data: &[u8],
+    weight_type: QuantType,
+    weight_stride: usize,
+    output: &mut [f32],
+    out_features: usize,
+    in_features: usize,
+    n_tokens: usize,
+    n_threads: usize,
+    quant_buf_q8_k: &mut Vec<BlockQ8_K>,
+) -> Result<(), String> {
+    let nb = in_features / QK_K;
+    quant_buf_q8_k.resize(n_tokens * nb, unsafe { std::mem::zeroed() });
+
+    // Two-phase work structure
+    #[repr(C)]
+    struct TwoPhaseWork {
+        input_ptr: usize,
+        quant_buf_ptr: usize,
+        weight_ptr: usize,
+        output_ptr: usize,
+        out_features: usize,
+        in_features: usize,
+        nb: usize,
+        row_stride: usize,
+        n_tokens: usize,
+        n_threads: usize,
+        // Barrier for phase sync
+        phase: std::sync::atomic::AtomicI32,
+        completed_quant: std::sync::atomic::AtomicI32,
+    }
+
+    unsafe fn two_phase_work_fn(
+        _chunk_start: usize,
+        _chunk_end: usize,
+        tid: usize,
+        data: usize,
+    ) {
+        let work = &*(data as *const TwoPhaseWork);
+
+        // Phase 1: Quantize tokens assigned to this thread
+        let tokens_per_thread =
+            (work.n_tokens + work.n_threads - 1) / work.n_threads;
+        let token_start = tid * tokens_per_thread;
+        let token_end = (token_start + tokens_per_thread).min(work.n_tokens);
+
+        for t in token_start..token_end {
+            let input_slice = std::slice::from_raw_parts(
+                (work.input_ptr as *const f32).add(t * work.in_features),
+                work.in_features,
+            );
+            let quant_slice = std::slice::from_raw_parts_mut(
+                (work.quant_buf_ptr as *mut BlockQ8_K).add(t * work.nb),
+                work.nb,
+            );
+            quant::quantize_q8_k(input_slice, quant_slice);
+        }
+
+        // Barrier: wait for all threads to finish quantization
+        let completed = work
+            .completed_quant
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if completed == (work.n_threads - 1) as i32 {
+            // Last thread to arrive - signal phase 2
+            work.phase.store(1, std::sync::atomic::Ordering::SeqCst);
+        } else {
+            // Spin wait for phase 2
+            while work.phase.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                std::hint::spin_loop();
+            }
+        }
+
+        // Phase 2: GEMM computation with work stealing
+        let quant_input = std::slice::from_raw_parts(
+            work.quant_buf_ptr as *const BlockQ8_K,
+            work.n_tokens * work.nb,
+        );
+
+        let chunk_size = 16usize;
+        let nchunk0 = (work.out_features + chunk_size - 1) / chunk_size;
+        let nchunk1 = (work.n_tokens + chunk_size - 1) / chunk_size;
+
+        // Use atomic counter for work stealing
+        static CHUNK_COUNTER: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        CHUNK_COUNTER.store(0, std::sync::atomic::Ordering::SeqCst);
+
+        let total_chunks = nchunk0 * nchunk1;
+        loop {
+            let chunk_idx =
+                CHUNK_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if chunk_idx >= total_chunks {
+                break;
+            }
+
+            let ichunk0 = chunk_idx / nchunk1;
+            let ichunk1 = chunk_idx % nchunk1;
+
+            let row_start = ichunk0 * chunk_size;
+            let row_end = (row_start + chunk_size).min(work.out_features);
+
+            let token_start = ichunk1 * chunk_size;
+            let token_end = (token_start + chunk_size).min(work.n_tokens);
+
+            for r in row_start..row_end {
+                for t in token_start..token_end {
+                    let row_blocks: &[crate::types::BlockQ5_K] =
+                        std::slice::from_raw_parts(
+                            (work.weight_ptr as *const u8)
+                                .add(r * work.row_stride)
+                                as *const crate::types::BlockQ5_K,
+                            work.nb,
+                        );
+                    let input_blocks =
+                        &quant_input[t * work.nb..(t + 1) * work.nb];
+                    let result =
+                        vec_dot::vec_dot_q5_k_q8_k(row_blocks, input_blocks);
+                    *(work.output_ptr as *mut f32)
+                        .add(t * work.out_features + r) = result;
+                }
+            }
+        }
+    }
+
+    let row_stride = if weight_stride > 0 {
+        weight_stride
+    } else {
+        nb * std::mem::size_of::<crate::types::BlockQ5_K>()
+    };
+
+    // Use thread-local counter for GEMM chunks
+    let mut work = TwoPhaseWork {
+        input_ptr: input.as_ptr() as usize,
+        quant_buf_ptr: quant_buf_q8_k.as_mut_ptr() as usize,
+        weight_ptr: weight_data.as_ptr() as usize,
+        output_ptr: output.as_mut_ptr() as usize,
+        out_features,
+        in_features,
+        nb,
+        row_stride,
+        n_tokens,
+        n_threads,
+        phase: std::sync::atomic::AtomicI32::new(0),
+        completed_quant: std::sync::atomic::AtomicI32::new(0),
+    };
+
+    unsafe {
+        crate::backend::thread_pool::parallel_fixed_raw(
+            n_threads, // Each thread runs work_fn once
+            n_threads,
+            two_phase_work_fn,
+            &mut work as *mut _ as usize,
+        );
+    }
+
+    Ok(())
+}

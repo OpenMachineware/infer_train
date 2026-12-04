@@ -348,7 +348,7 @@ impl ForwardExecutor {
                 n_threads,
             ),
             graph_executor: crate::backend::thread_pool::GraphExecutor::new(
-                n_threads,
+                n_threads_batch,
             ),
             attn_output_q8k,
             gate_q8k,
