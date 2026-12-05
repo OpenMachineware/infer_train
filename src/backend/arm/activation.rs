@@ -1,39 +1,162 @@
 // SPDX-License-Identifier: Apache-2.0-or-later
 // Copyright 2026 Jia Liu
 
-// Activation functions
+// Activation functions with NEON optimization
+
+#[cfg(target_arch = "aarch64")]
+use std::arch::aarch64::*;
+
+/// Fast NEON exp approximation (adapted from llama.cpp/ARM)
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn neon_expf(x: float32x4_t) -> float32x4_t {
+    let r = vdupq_n_f32(12582912.0);
+    let z = vfmaq_f32(r, x, vdupq_n_f32(1.442695f32));
+    let n = vsubq_f32(z, r);
+    let b = vfmsq_f32(
+        vfmsq_f32(x, n, vdupq_n_f32(0.693147f32)),
+        n,
+        vdupq_n_f32(2.416_839e-7f32),
+    );
+    let e = vshlq_n_u32(vreinterpretq_u32_f32(z), 23);
+    let k = vreinterpretq_f32_u32(vaddq_u32(
+        e,
+        vreinterpretq_u32_f32(vdupq_n_f32(1.0)),
+    ));
+    let c = vcagtq_f32(n, vdupq_n_f32(126.0));
+    let u = vmulq_f32(b, b);
+
+    let c0 = vdupq_n_f32(0.999892f32);
+    let c1 = vdupq_n_f32(0.499567f32);
+    let c2 = vdupq_n_f32(0.166614f32);
+    let c3 = vdupq_n_f32(0.042003f32);
+    let c4 = vdupq_n_f32(0.008266f32);
+
+    let poly1 = vfmaq_f32(c3, c4, b);
+    let poly2 = vfmaq_f32(c2, poly1, b);
+    let poly3 = vfmaq_f32(c1, poly2, b);
+    let poly4 = vmulq_f32(c0, b);
+    let j = vfmaq_f32(poly4, poly3, u);
+
+    let c_mask = vreinterpretq_u64_u32(c);
+    if vaddvq_u64(c_mask) == 0 {
+        return vfmaq_f32(k, j, k);
+    }
+
+    let d = vandq_u32(vclezq_f32(n), vdupq_n_u32(2164260864));
+    let s1 = vreinterpretq_f32_u32(vaddq_u32(d, vdupq_n_u32(2130706432)));
+    let s2 = vreinterpretq_f32_u32(vsubq_u32(e, d));
+    vbslq_f32(
+        vcagtq_f32(n, vdupq_n_f32(192.0)),
+        vmulq_f32(s1, s1),
+        vbslq_f32(c, vmulq_f32(vfmaq_f32(s2, s2, j), s1), vfmaq_f32(k, k, j)),
+    )
+}
 
 /// SiLU (Swish) activation: silu(x) = x / (1 + exp(-x))
+/// NEON optimized version
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+pub unsafe fn silu_f32_neon(x: &[f32], output: &mut [f32]) {
+    let n = x.len();
+    let chunks = n / 4;
+    let one = vdupq_n_f32(1.0);
+
+    for i in 0..chunks {
+        let xi = vld1q_f32(x.as_ptr().add(i * 4));
+        let neg_x = vnegq_f32(xi);
+        let exp_neg_x = neon_expf(neg_x);
+        let denom = vaddq_f32(one, exp_neg_x);
+        let result = vdivq_f32(xi, denom);
+        vst1q_f32(output.as_mut_ptr().add(i * 4), result);
+    }
+
+    // Handle remainder
+    for i in (chunks * 4)..n {
+        let exp_val = fast_expf(-x[i]);
+        output[i] = x[i] / (1.0 + exp_val);
+    }
+}
+
+/// Fast scalar exp using NEON
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn fast_expf(x: f32) -> f32 {
+    let vec = vdupq_n_f32(x);
+    let result = neon_expf(vec);
+    vgetq_lane_f32(result, 0)
+}
+
+/// In-place SiLU activation (NEON optimized)
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+pub unsafe fn silu_f32_inplace_neon(x: &mut [f32]) {
+    let n = x.len();
+    let chunks = n / 4;
+    let one = vdupq_n_f32(1.0);
+
+    for i in 0..chunks {
+        let xi = vld1q_f32(x.as_ptr().add(i * 4));
+        let neg_x = vnegq_f32(xi);
+        let exp_neg_x = neon_expf(neg_x);
+        let denom = vaddq_f32(one, exp_neg_x);
+        let result = vdivq_f32(xi, denom);
+        vst1q_f32(x.as_mut_ptr().add(i * 4), result);
+    }
+
+    // Handle remainder
+    for i in (chunks * 4)..n {
+        let exp_val = fast_expf(-x[i]);
+        x[i] = x[i] / (1.0 + exp_val);
+    }
+}
+
+/// Fused SwiGLU: output = silu(gate) * up (NEON optimized)
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+pub unsafe fn swiglu_f32_neon(gate: &[f32], up: &[f32], output: &mut [f32]) {
+    let n = gate.len();
+    let chunks = n / 4;
+    let one = vdupq_n_f32(1.0);
+
+    for i in 0..chunks {
+        let gate_i = vld1q_f32(gate.as_ptr().add(i * 4));
+        let up_i = vld1q_f32(up.as_ptr().add(i * 4));
+
+        let neg_gate = vnegq_f32(gate_i);
+        let exp_neg_gate = neon_expf(neg_gate);
+        let denom = vaddq_f32(one, exp_neg_gate);
+        let silu = vdivq_f32(gate_i, denom);
+        let result = vmulq_f32(silu, up_i);
+
+        vst1q_f32(output.as_mut_ptr().add(i * 4), result);
+    }
+
+    // Handle remainder
+    for i in (chunks * 4)..n {
+        let exp_val = fast_expf(-gate[i]);
+        let silu = gate[i] / (1.0 + exp_val);
+        output[i] = silu * up[i];
+    }
+}
+
+// Public wrappers that call NEON versions
 #[cfg(target_arch = "aarch64")]
 pub fn silu_f32(x: &[f32], output: &mut [f32]) {
-    let n = x.len();
-    assert_eq!(n, output.len());
-
-    // Use scalar implementation - compiler auto-vectorizes well
-    for i in 0..n {
-        output[i] = x[i] / (1.0 + (-x[i]).exp());
-    }
+    assert_eq!(x.len(), output.len());
+    unsafe { silu_f32_neon(x, output) };
 }
 
-/// In-place SiLU activation
 #[cfg(target_arch = "aarch64")]
 pub fn silu_f32_inplace(x: &mut [f32]) {
-    for i in 0..x.len() {
-        x[i] = x[i] / (1.0 + (-x[i]).exp());
-    }
+    unsafe { silu_f32_inplace_neon(x) };
 }
 
-/// Fused SwiGLU: output = silu(gate) * up
 #[cfg(target_arch = "aarch64")]
 pub fn swiglu_f32(gate: &[f32], up: &[f32], output: &mut [f32]) {
     debug_assert_eq!(gate.len(), up.len());
     debug_assert_eq!(gate.len(), output.len());
-
-    let n = gate.len();
-    for i in 0..n {
-        let silu = gate[i] / (1.0 + (-gate[i]).exp());
-        output[i] = silu * up[i];
-    }
+    unsafe { swiglu_f32_neon(gate, up, output) };
 }
 
 // Fallback scalar implementations

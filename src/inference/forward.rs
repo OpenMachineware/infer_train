@@ -1520,9 +1520,10 @@ impl ForwardExecutor {
         )?;
         self.time_op("gate_up_proj", t_gate_up.elapsed().as_micros() as u64);
 
-        // Batch SwiGLU
+        // Batch SwiGLU - inplace on gate
         let t_swiglu = std::time::Instant::now();
         silu_f32_inplace(gate);
+        // Element-wise multiply gate * up
         for i in 0..n_tokens * intermediate_size {
             gate[i] *= up[i];
         }
