@@ -28,10 +28,9 @@ const TILED_TILE_ROWS: usize = 256; // Max rows in accumulator window
 
 const QK4_0: usize = 32;
 
-/// Batched GEMV for Q4_K with three-path GEMM optimization:
-/// - batch <= 16 (narrow path): weight-centric, memory-bound case
-///   Process weights row by row, reusing each weight row across all tokens
-/// - batch > 16 (standard path): block-tiling for L1 cache reuse
+/// Batched GEMV for Q4_K matching llama.cpp's stock path strategy:
+/// - prefill (n_tokens > out_features): parallelize by tokens
+/// - decode (out_features > n_tokens): parallelize by rows
 pub fn mul_mat_q4_k(
     weight_data: &[u8],
     weight_stride: usize,
@@ -49,189 +48,126 @@ pub fn mul_mat_q4_k(
         nb * std::mem::size_of::<BlockQ4_K>()
     };
 
-    // Block-tiling for both single and multi-threaded
-    // Key optimization: process in 16x16 tiles to maximize cache reuse
+    // Select chunk size based on which dimension is larger
+    // llama.cpp: chunk_size = 16, but 64 when nr0 == 1 or nr1 == 1
+    let chunk_size = if out_features == 1 || n_tokens == 1 { 64 } else { 16 };
 
-    if n_tokens <= TILED_MICRO {
-        // Narrow path (batch <= 16): memory-bound case
-        // Process weights row by row, reusing each weight row across all tokens
-        // This is optimal for memory bandwidth as each weight row is read once
-        #[repr(C)]
-        struct NarrowWork {
-            output_ptr: usize,
-            weight_ptr: usize,
-            input_ptr: usize,
-            out_features: usize,
-            n_tokens: usize,
-            nb: usize,
-            row_stride: usize,
+    let mut nchunk0 = (out_features + chunk_size - 1) / chunk_size;
+    let mut nchunk1 = (n_tokens + chunk_size - 1) / chunk_size;
+
+    // If chunking is poor for the number of threads, re-chunk by thread
+    // This matches llama.cpp's logic exactly
+    if nchunk0 * nchunk1 < n_threads * 4 {
+        // Distribute thread work across the larger dimension
+        if out_features > n_tokens {
+            nchunk0 = n_threads;
+            nchunk1 = 1;
+        } else {
+            nchunk0 = 1;
+            nchunk1 = n_threads;
         }
+    }
 
-        let work = NarrowWork {
-            output_ptr: output.as_mut_ptr() as usize,
-            weight_ptr: weight_data.as_ptr() as usize,
-            input_ptr: input.as_ptr() as usize,
-            out_features,
-            n_tokens,
-            nb,
-            row_stride,
-        };
+    let n_chunks = nchunk0 * nchunk1;
 
-        unsafe fn narrow_work_fn(row_idx: usize, _tid: usize, data: *const u8) {
-            let work = &*(data as *const NarrowWork);
-            let output_ptr = work.output_ptr as *mut f32;
-            let weight_ptr = work.weight_ptr as *const u8;
-            let input_ptr = work.input_ptr as *const BlockQ8_K;
+    #[repr(C)]
+    struct ChunkWork {
+        output_ptr: usize,
+        weight_ptr: usize,
+        input_ptr: usize,
+        out_features: usize,
+        n_tokens: usize,
+        nb: usize,
+        row_stride: usize,
+        chunk_size: usize,
+        nchunk0: usize,
+        nchunk1: usize,
+    }
 
-            let row_blocks: &[BlockQ4_K] = std::slice::from_raw_parts(
-                weight_ptr.add(row_idx * work.row_stride) as *const BlockQ4_K,
-                work.nb,
-            );
+    let work = ChunkWork {
+        output_ptr: output.as_mut_ptr() as usize,
+        weight_ptr: weight_data.as_ptr() as usize,
+        input_ptr: input.as_ptr() as usize,
+        out_features,
+        n_tokens,
+        nb,
+        row_stride,
+        chunk_size,
+        nchunk0,
+        nchunk1,
+    };
 
-            for t in 0..work.n_tokens {
-                let input_slice = std::slice::from_raw_parts(
-                    input_ptr.add(t * work.nb),
-                    work.nb,
-                );
-                let result = vec_dot_q4_k_q8_k(row_blocks, input_slice);
-                *output_ptr.add(t * work.out_features + row_idx) = result;
-            }
-        }
+    // Block-tiling with 16x16 blocks and tmp buffer (matching llama.cpp)
+    unsafe fn chunk_work_fn(chunk_idx: usize, _tid: usize, data: *const u8) {
+        let work = &*(data as *const ChunkWork);
+        let output_ptr = work.output_ptr as *mut f32;
+        let weight_ptr = work.weight_ptr as *const u8;
+        let input_ptr = work.input_ptr as *const BlockQ8_K;
 
-        unsafe {
-            crate::backend::thread_pool::parallel_stealing_raw(
-                out_features,
-                n_threads,
-                narrow_work_fn,
-                &work as *const _ as *const u8,
-            );
-        }
-    } else {
-        // Standard path (batch > 16): 2D chunk processing
-        // Key optimization: process in 2D chunks with accumulator to reduce memory writes
-        // - chunk_size = 256 (dynamically adjusted)
-        // - 2D decomposition: nchunk0 (out_features) x nchunk1 (n_tokens)
-        // - accumulator in L2 cache for better throughput
+        // Decode 2D chunk index
+        let ichunk0 = chunk_idx % work.nchunk0;
+        let ichunk1 = chunk_idx / work.nchunk0;
 
-        // Use fine-grained chunking (16) for better work stealing
-        // Matches llama.cpp's thread distribution strategy
-        let mut chunk_size = 16usize;
-        let mut nchunk0 = (out_features + chunk_size - 1) / chunk_size;
-        let mut nchunk1 = (n_tokens + chunk_size - 1) / chunk_size;
-        while nchunk0 * nchunk1 < n_threads * 4 && chunk_size > 16 {
-            chunk_size /= 2;
-            nchunk0 = (out_features + chunk_size - 1) / chunk_size;
-            nchunk1 = (n_tokens + chunk_size - 1) / chunk_size;
-        }
+        // Row range for this chunk
+        let dr0 = (work.out_features + work.nchunk0 - 1) / work.nchunk0;
+        let ir0_start = ichunk0 * dr0;
+        let ir0_end = (ir0_start + dr0).min(work.out_features);
 
-        // Total number of 2D chunks
-        let n_chunks = nchunk0 * nchunk1;
+        // Token range for this chunk
+        let dr1 = (work.n_tokens + work.nchunk1 - 1) / work.nchunk1;
+        let ir1_start = ichunk1 * dr1;
+        let ir1_end = (ir1_start + dr1).min(work.n_tokens);
 
-        // Use 2D chunk-based processing for better cache utilization
-        #[repr(C)]
-        struct ChunkWork {
-            output_ptr: usize,
-            weight_ptr: usize,
-            input_ptr: usize,
-            out_features: usize,
-            n_tokens: usize,
-            nb: usize,
-            row_stride: usize,
-            chunk_size: usize,
-            nchunk0: usize,
-        }
+        // Block-tiling: 16x16 blocks with tmp buffer
+        const BLCK_0: usize = 16;
+        const BLCK_1: usize = 16;
+        let mut tmp = [0.0f32; BLCK_0 * BLCK_1];
 
-        let work = ChunkWork {
-            output_ptr: output.as_mut_ptr() as usize,
-            weight_ptr: weight_data.as_ptr() as usize,
-            input_ptr: input.as_ptr() as usize,
-            out_features,
-            n_tokens,
-            nb,
-            row_stride,
-            chunk_size,
-            nchunk0,
-        };
+        for iir1 in (ir1_start..ir1_end).step_by(BLCK_1) {
+            let ir1_end_block = (iir1 + BLCK_1).min(ir1_end);
 
-        unsafe fn chunk_work_fn(
-            chunk_idx: usize,
-            _tid: usize,
-            data: *const u8,
-        ) {
-            let work = &*(data as *const ChunkWork);
-            let output_ptr = work.output_ptr as *mut f32;
-            let weight_ptr = work.weight_ptr as *const u8;
-            let input_ptr = work.input_ptr as *const BlockQ8_K;
+            for iir0 in (ir0_start..ir0_end).step_by(BLCK_0) {
+                let ir0_end_block = (iir0 + BLCK_0).min(ir0_end);
 
-            // Decode 2D chunk index: chunk_idx = ichunk0 + ichunk1 * nchunk0
-            let ichunk0 = chunk_idx % work.nchunk0;
-            let ichunk1 = chunk_idx / work.nchunk0;
-
-            // Row range for this chunk
-            let row_start = ichunk0 * work.chunk_size;
-            let row_end = (row_start + work.chunk_size).min(work.out_features);
-            let n_rows = row_end - row_start;
-
-            // Token range for this chunk
-            let token_start = ichunk1 * work.chunk_size;
-            let token_end = (token_start + work.chunk_size).min(work.n_tokens);
-
-            // Process each token in this chunk, write directly to output
-            for token_idx in token_start..token_end {
-                let input_slice = std::slice::from_raw_parts(
-                    input_ptr.add(token_idx * work.nb),
-                    work.nb,
-                );
-
-                // Process rows with 2-row optimization
-                let mut i = 0;
-                while i + 1 < n_rows {
-                    let row0_blocks: &[BlockQ4_K] = std::slice::from_raw_parts(
-                        weight_ptr.add((row_start + i) * work.row_stride)
-                            as *const BlockQ4_K,
+                // Process 16x16 block into tmp
+                for ir1 in iir1..ir1_end_block {
+                    let input_slice = std::slice::from_raw_parts(
+                        input_ptr.add(ir1 * work.nb),
                         work.nb,
                     );
-                    let row1_blocks: &[BlockQ4_K] = std::slice::from_raw_parts(
-                        weight_ptr.add((row_start + i + 1) * work.row_stride)
-                            as *const BlockQ4_K,
-                        work.nb,
-                    );
-                    let (r0, r1) = vec_dot_q4_k_q8_k_2rows_1input(
-                        row0_blocks,
-                        row1_blocks,
-                        input_slice,
-                    );
-                    *output_ptr
-                        .add(token_idx * work.out_features + row_start + i) =
-                        r0;
-                    *output_ptr.add(
-                        token_idx * work.out_features + row_start + i + 1,
-                    ) = r1;
-                    i += 2;
+
+                    for ir0 in iir0..ir0_end_block {
+                        let row_blocks: &[BlockQ4_K] =
+                            std::slice::from_raw_parts(
+                                weight_ptr.add(ir0 * work.row_stride)
+                                    as *const BlockQ4_K,
+                                work.nb,
+                            );
+                        let result = vec_dot_q4_k_q8_k(row_blocks, input_slice);
+                        tmp[(ir1 - iir1) * BLCK_0 + (ir0 - iir0)] = result;
+                    }
                 }
 
-                if i < n_rows {
-                    let row_blocks: &[BlockQ4_K] = std::slice::from_raw_parts(
-                        weight_ptr.add((row_start + i) * work.row_stride)
-                            as *const BlockQ4_K,
-                        work.nb,
-                    );
-                    let result = vec_dot_q4_k_q8_k(row_blocks, input_slice);
-                    *output_ptr
-                        .add(token_idx * work.out_features + row_start + i) =
-                        result;
+                // Copy tmp to output
+                for ir1 in iir1..ir1_end_block {
+                    let dst_col =
+                        output_ptr.add(ir1 * work.out_features + iir0);
+                    for ir0 in iir0..ir0_end_block {
+                        *dst_col.add(ir0 - iir0) =
+                            tmp[(ir1 - iir1) * BLCK_0 + (ir0 - iir0)];
+                    }
                 }
             }
         }
+    }
 
-        unsafe {
-            crate::backend::thread_pool::parallel_stealing_raw(
-                n_chunks,
-                n_threads,
-                chunk_work_fn,
-                &work as *const _ as *const u8,
-            );
-        }
+    unsafe {
+        crate::backend::thread_pool::parallel_stealing_raw(
+            n_chunks,
+            n_threads,
+            chunk_work_fn,
+            &work as *const _ as *const u8,
+        );
     }
 
     Ok(())
@@ -401,14 +337,20 @@ fn mul_mat_q5_k_original(
         }
     } else {
         // Standard path (batch > 16): 2D chunk processing
-        // Use fine-grained chunking for better work stealing
-        let mut chunk_size = 16usize;
+        // llama.cpp strategy: use fine-grained chunking by default
+        let chunk_size = 16usize;
         let mut nchunk0 = (out_features + chunk_size - 1) / chunk_size;
         let mut nchunk1 = (n_tokens + chunk_size - 1) / chunk_size;
-        while nchunk0 * nchunk1 < n_threads * 4 && chunk_size > 16 {
-            chunk_size /= 2;
-            nchunk0 = (out_features + chunk_size - 1) / chunk_size;
-            nchunk1 = (n_tokens + chunk_size - 1) / chunk_size;
+
+        // Only use one-chunk-per-thread when there aren't enough chunks
+        if nchunk0 * nchunk1 < n_threads * 4 {
+            if out_features > n_tokens {
+                nchunk0 = n_threads;
+                nchunk1 = 1;
+            } else {
+                nchunk0 = 1;
+                nchunk1 = n_threads;
+            }
         }
 
         let n_chunks = nchunk0 * nchunk1;
@@ -585,14 +527,20 @@ pub fn mul_mat_q6_k(
         }
     } else {
         // Standard path (batch > 16): 2D chunk processing
-        // Use fine-grained chunking for better work stealing
-        let mut chunk_size = 16usize;
+        // llama.cpp strategy: use fine-grained chunking by default
+        let chunk_size = 16usize;
         let mut nchunk0 = (out_features + chunk_size - 1) / chunk_size;
         let mut nchunk1 = (n_tokens + chunk_size - 1) / chunk_size;
-        while nchunk0 * nchunk1 < n_threads * 4 && chunk_size > 16 {
-            chunk_size /= 2;
-            nchunk0 = (out_features + chunk_size - 1) / chunk_size;
-            nchunk1 = (n_tokens + chunk_size - 1) / chunk_size;
+
+        // Only use one-chunk-per-thread when there aren't enough chunks
+        if nchunk0 * nchunk1 < n_threads * 4 {
+            if out_features > n_tokens {
+                nchunk0 = n_threads;
+                nchunk1 = 1;
+            } else {
+                nchunk0 = 1;
+                nchunk1 = n_threads;
+            }
         }
 
         let n_chunks = nchunk0 * nchunk1;
@@ -796,14 +744,20 @@ pub fn mul_mat_iq4_xs(
         }
     } else {
         // Standard path (batch > 16): 2D chunk processing
-        // Use fine-grained chunking for better work stealing
-        let mut chunk_size = 16usize;
+        // llama.cpp strategy: use fine-grained chunking by default
+        let chunk_size = 16usize;
         let mut nchunk0 = (out_features + chunk_size - 1) / chunk_size;
         let mut nchunk1 = (n_tokens + chunk_size - 1) / chunk_size;
-        while nchunk0 * nchunk1 < n_threads * 4 && chunk_size > 16 {
-            chunk_size /= 2;
-            nchunk0 = (out_features + chunk_size - 1) / chunk_size;
-            nchunk1 = (n_tokens + chunk_size - 1) / chunk_size;
+
+        // Only use one-chunk-per-thread when there aren't enough chunks
+        if nchunk0 * nchunk1 < n_threads * 4 {
+            if out_features > n_tokens {
+                nchunk0 = n_threads;
+                nchunk1 = 1;
+            } else {
+                nchunk0 = 1;
+                nchunk1 = n_threads;
+            }
         }
 
         let n_chunks = nchunk0 * nchunk1;
@@ -1075,55 +1029,25 @@ pub fn mul_mat_q5_k_parallel_safe(
         nb * std::mem::size_of::<BlockQ5_K>()
     };
 
-    // Block tiling constants
-    const BLK_0: usize = 16; // rows per block
-    const BLK_1: usize = 16; // tokens per block
+    // Select chunk size based on which dimension is larger
+    // llama.cpp: chunk_size = 16, but 64 when nr0 == 1 or nr1 == 1
+    let chunk_size = if out_features == 1 || n_tokens == 1 { 64 } else { 16 };
 
-    // Single-threaded path
-    if n_threads <= 1 {
-        let weight_ptr = weight_data.as_ptr();
-        let input_ptr = input.as_ptr();
+    let mut nchunk0 = (out_features + chunk_size - 1) / chunk_size;
+    let mut nchunk1 = (n_tokens + chunk_size - 1) / chunk_size;
 
-        // Process in 16x16 blocks
-        for row_block in (0..out_features).step_by(BLK_0) {
-            let row_end = (row_block + BLK_0).min(out_features);
-            let n_rows = row_end - row_block;
-
-            for token_block in (0..n_tokens).step_by(BLK_1) {
-                let token_end = (token_block + BLK_1).min(n_tokens);
-                let n_tokens_block = token_end - token_block;
-
-                for i in 0..n_rows {
-                    let r = row_block + i;
-                    let row_blocks: &[BlockQ5_K] = unsafe {
-                        std::slice::from_raw_parts(
-                            weight_ptr.add(r * row_stride) as *const BlockQ5_K,
-                            nb,
-                        )
-                    };
-                    for j in 0..n_tokens_block {
-                        let t = token_block + j;
-                        let input_slice = unsafe {
-                            std::slice::from_raw_parts(
-                                input_ptr.add(t * nb),
-                                nb,
-                            )
-                        };
-                        output[t * out_features + r] =
-                            vec_dot_q5_k_q8_k(row_blocks, input_slice);
-                    }
-                }
-            }
+    // If chunking is poor for the number of threads, re-chunk by thread
+    // This matches llama.cpp's logic exactly
+    if nchunk0 * nchunk1 < n_threads * 4 {
+        // Distribute thread work across the larger dimension
+        if out_features > n_tokens {
+            nchunk0 = n_threads;
+            nchunk1 = 1;
+        } else {
+            nchunk0 = 1;
+            nchunk1 = n_threads;
         }
-        return Ok(());
     }
-
-    // Multi-threaded path with 2D chunk decomposition
-    // Use fine-grained chunking (16x16) for better work stealing
-    // This matches the chunk size used by reference implementations
-    let chunk_size = 16usize;
-    let nchunk0 = (out_features + chunk_size - 1) / chunk_size;
-    let nchunk1 = (n_tokens + chunk_size - 1) / chunk_size;
 
     let n_chunks = nchunk0 * nchunk1;
 
@@ -1154,86 +1078,64 @@ pub fn mul_mat_q5_k_parallel_safe(
         nchunk1,
     };
 
-    unsafe fn chunk_work_fn(
-        chunk_start: usize,
-        chunk_end: usize,
-        _tid: usize,
-        data: usize,
-    ) {
+    // Block-tiling with 16x16 blocks and tmp buffer (matching llama.cpp)
+    unsafe fn chunk_work_fn(chunk_idx: usize, _tid: usize, data: *const u8) {
         let work = &*(data as *const ChunkWork);
         let output_ptr = work.output_ptr as *mut f32;
         let weight_ptr = work.weight_ptr as *const u8;
         let input_ptr = work.input_ptr as *const BlockQ8_K;
-        let chunk_size = work.chunk_size;
-        let nchunk1 = work.nchunk1;
 
-        for chunk_idx in chunk_start..chunk_end {
-            // 2D decomposition: row-major ordering of chunks
-            // ichunk0 = row chunk index, ichunk1 = token chunk index
-            let ichunk0 = chunk_idx / nchunk1;
-            let ichunk1 = chunk_idx % nchunk1;
-            let row_start = ichunk0 * chunk_size;
-            let row_end = (row_start + chunk_size).min(work.out_features);
-            let token_start = ichunk1 * chunk_size;
-            let token_end = (token_start + chunk_size).min(work.n_tokens);
+        // Decode 2D chunk index
+        let ichunk0 = chunk_idx % work.nchunk0;
+        let ichunk1 = chunk_idx / work.nchunk0;
 
-            // Process in 16x16 blocks with 2-rows optimization
-            for row_block in (row_start..row_end).step_by(BLK_0) {
-                let rb_end = (row_block + BLK_0).min(row_end);
-                let n_rows = rb_end - row_block;
+        // Row range for this chunk
+        let dr0 = (work.out_features + work.nchunk0 - 1) / work.nchunk0;
+        let ir0_start = ichunk0 * dr0;
+        let ir0_end = (ir0_start + dr0).min(work.out_features);
 
-                for token_block in (token_start..token_end).step_by(BLK_1) {
-                    let tb_end = (token_block + BLK_1).min(token_end);
-                    let n_tokens_block = tb_end - token_block;
+        // Token range for this chunk
+        let dr1 = (work.n_tokens + work.nchunk1 - 1) / work.nchunk1;
+        let ir1_start = ichunk1 * dr1;
+        let ir1_end = (ir1_start + dr1).min(work.n_tokens);
 
-                    // Process rows in pairs for 2-rows optimization
-                    let mut i = 0;
-                    while i + 1 < n_rows {
-                        let r0 = row_block + i;
-                        let r1 = row_block + i + 1;
-                        let row0: &[BlockQ5_K] = std::slice::from_raw_parts(
-                            weight_ptr.add(r0 * work.row_stride)
-                                as *const BlockQ5_K,
-                            work.nb,
-                        );
-                        let row1: &[BlockQ5_K] = std::slice::from_raw_parts(
-                            weight_ptr.add(r1 * work.row_stride)
-                                as *const BlockQ5_K,
-                            work.nb,
-                        );
-                        for j in 0..n_tokens_block {
-                            let t = token_block + j;
-                            let input_slice = std::slice::from_raw_parts(
-                                input_ptr.add(t * work.nb),
+        // Block-tiling: 16x16 blocks with tmp buffer
+        const BLCK_0: usize = 16;
+        const BLCK_1: usize = 16;
+        let mut tmp = [0.0f32; BLCK_0 * BLCK_1];
+
+        for iir1 in (ir1_start..ir1_end).step_by(BLCK_1) {
+            let ir1_end_block = (iir1 + BLCK_1).min(ir1_end);
+
+            for iir0 in (ir0_start..ir0_end).step_by(BLCK_0) {
+                let ir0_end_block = (iir0 + BLCK_0).min(ir0_end);
+
+                // Process 16x16 block into tmp
+                for ir1 in iir1..ir1_end_block {
+                    let input_slice = std::slice::from_raw_parts(
+                        input_ptr.add(ir1 * work.nb),
+                        work.nb,
+                    );
+
+                    for ir0 in iir0..ir0_end_block {
+                        let row_blocks: &[BlockQ5_K] =
+                            std::slice::from_raw_parts(
+                                weight_ptr.add(ir0 * work.row_stride)
+                                    as *const BlockQ5_K,
                                 work.nb,
                             );
-                            let (v0, v1) = vec_dot_q5_k_q8_k_2rows_1input(
-                                row0,
-                                row1,
-                                input_slice,
-                            );
-                            *output_ptr.add(t * work.out_features + r0) = v0;
-                            *output_ptr.add(t * work.out_features + r1) = v1;
-                        }
-                        i += 2;
+                        let result = vec_dot_q5_k_q8_k(row_blocks, input_slice);
+                        tmp[(ir1 - iir1) * BLCK_0 + (ir0 - iir0)] = result;
                     }
-                    // Handle odd row
-                    if i < n_rows {
-                        let r = row_block + i;
-                        let row: &[BlockQ5_K] = std::slice::from_raw_parts(
-                            weight_ptr.add(r * work.row_stride)
-                                as *const BlockQ5_K,
-                            work.nb,
-                        );
-                        for j in 0..n_tokens_block {
-                            let t = token_block + j;
-                            let input_slice = std::slice::from_raw_parts(
-                                input_ptr.add(t * work.nb),
-                                work.nb,
-                            );
-                            *output_ptr.add(t * work.out_features + r) =
-                                vec_dot_q5_k_q8_k(row, input_slice);
-                        }
+                }
+
+                // Copy tmp to output
+                for ir1 in iir1..ir1_end_block {
+                    let dst_col =
+                        output_ptr.add(ir1 * work.out_features + iir0);
+                    for ir0 in iir0..ir0_end_block {
+                        *dst_col.add(ir0 - iir0) =
+                            tmp[(ir1 - iir1) * BLCK_0 + (ir0 - iir0)];
                     }
                 }
             }
@@ -1241,11 +1143,11 @@ pub fn mul_mat_q5_k_parallel_safe(
     }
 
     unsafe {
-        crate::backend::thread_pool::parallel_fixed_raw(
+        crate::backend::thread_pool::parallel_stealing_raw(
             n_chunks,
             n_threads,
             chunk_work_fn,
-            &work as *const _ as usize,
+            &work as *const _ as *const u8,
         );
     }
 
@@ -1313,25 +1215,21 @@ pub fn mul_mat_q4_k_parallel_safe(
         return Ok(());
     }
 
-    // Multi-threaded path with 2D chunk decomposition
-    let mut chunk_size = 16usize;
+    // Multi-threaded path: 2D chunk processing
+    // llama.cpp strategy: use fine-grained chunking by default
+    let chunk_size = 16usize;
     let mut nchunk0 = (out_features + chunk_size - 1) / chunk_size;
     let mut nchunk1 = (n_tokens + chunk_size - 1) / chunk_size;
 
-    while nchunk0 * nchunk1 < n_threads * 4 && chunk_size > 16 {
-        chunk_size /= 2;
-        nchunk0 = (out_features + chunk_size - 1) / chunk_size;
-        nchunk1 = (n_tokens + chunk_size - 1) / chunk_size;
-    }
-
-    if nchunk0 * nchunk1 < n_threads {
-        return Err(format!(
-            "GEMM chunk decomposition failed: out_features={}, n_tokens={}, n_threads={}, got {} chunks",
-            out_features,
-            n_tokens,
-            n_threads,
-            nchunk0 * nchunk1
-        ));
+    // Only use one-chunk-per-thread when there aren't enough chunks
+    if nchunk0 * nchunk1 < n_threads * 4 {
+        if out_features > n_tokens {
+            nchunk0 = n_threads;
+            nchunk1 = 1;
+        } else {
+            nchunk0 = 1;
+            nchunk1 = n_threads;
+        }
     }
 
     let n_chunks = nchunk0 * nchunk1;
@@ -1489,28 +1387,21 @@ pub fn mul_mat_q6_k_parallel_safe(
         return Ok(());
     }
 
-    // Multi-threaded path with 2D chunk decomposition
-    let mut chunk_size = 16usize;
+    // Multi-threaded path: 2D chunk processing
+    // llama.cpp strategy: use fine-grained chunking by default
+    let chunk_size = 16usize;
     let mut nchunk0 = (out_features + chunk_size - 1) / chunk_size;
     let mut nchunk1 = (n_tokens + chunk_size - 1) / chunk_size;
 
-    // Try smaller chunk sizes to get enough chunks
-    while nchunk0 * nchunk1 < n_threads * 4 && chunk_size > 16 {
-        chunk_size /= 2;
-        nchunk0 = (out_features + chunk_size - 1) / chunk_size;
-        nchunk1 = (n_tokens + chunk_size - 1) / chunk_size;
-    }
-
-    // No fallback - error if still not enough chunks
-    if nchunk0 * nchunk1 < n_threads {
-        return Err(format!(
-            "GEMM chunk decomposition failed: out_features={}, n_tokens={}, n_threads={}, got {} chunks (need >= {})",
-            out_features,
-            n_tokens,
-            n_threads,
-            nchunk0 * nchunk1,
-            n_threads
-        ));
+    // Only use one-chunk-per-thread when there aren't enough chunks
+    if nchunk0 * nchunk1 < n_threads * 4 {
+        if out_features > n_tokens {
+            nchunk0 = n_threads;
+            nchunk1 = 1;
+        } else {
+            nchunk0 = 1;
+            nchunk1 = n_threads;
+        }
     }
 
     let n_chunks = nchunk0 * nchunk1;
@@ -1652,24 +1543,20 @@ pub fn mul_mat_iq4_xs_parallel_safe(
     }
 
     // 2D chunk processing
-    let mut chunk_size = 16usize;
+    // llama.cpp strategy: use fine-grained chunking by default
+    let chunk_size = 16usize;
     let mut nchunk0 = (out_features + chunk_size - 1) / chunk_size;
     let mut nchunk1 = (n_tokens + chunk_size - 1) / chunk_size;
-    while nchunk0 * nchunk1 < n_threads * 4 && chunk_size > 16 {
-        chunk_size /= 2;
-        nchunk0 = (out_features + chunk_size - 1) / chunk_size;
-        nchunk1 = (n_tokens + chunk_size - 1) / chunk_size;
-    }
 
-    // No fallback - error if not enough chunks
-    if nchunk0 * nchunk1 < n_threads {
-        return Err(format!(
-            "IQ4_XS GEMM chunk decomposition failed: out_features={}, n_tokens={}, n_threads={}, got {} chunks",
-            out_features,
-            n_tokens,
-            n_threads,
-            nchunk0 * nchunk1
-        ));
+    // Only use one-chunk-per-thread when there aren't enough chunks
+    if nchunk0 * nchunk1 < n_threads * 4 {
+        if out_features > n_tokens {
+            nchunk0 = n_threads;
+            nchunk1 = 1;
+        } else {
+            nchunk0 = 1;
+            nchunk1 = n_threads;
+        }
     }
 
     let n_chunks = nchunk0 * nchunk1;
@@ -1772,6 +1659,7 @@ pub struct GemmOp {
     pub quant_type: QuantType,
     pub chunk_size: usize,
     pub nchunk0: usize,
+    pub nchunk1: usize,
 }
 
 impl GemmOp {
@@ -1798,16 +1686,25 @@ impl GemmOp {
             }
         };
 
-        // Use fine-grained chunking for better work stealing
-        let mut chunk_size = 16usize;
+        // Select chunk size based on which dimension is larger
+        // llama.cpp: chunk_size = 16, but 64 when nr0 == 1 or nr1 == 1
+        let n_threads = 8;
+        let chunk_size =
+            if out_features == 1 || n_tokens == 1 { 64 } else { 16 };
         let mut nchunk0 = (out_features + chunk_size - 1) / chunk_size;
         let mut nchunk1 = (n_tokens + chunk_size - 1) / chunk_size;
-        // Ensure enough chunks for all threads
-        let n_threads = 8;
-        while nchunk0 * nchunk1 < n_threads * 4 && chunk_size > 16 {
-            chunk_size /= 2;
-            nchunk0 = (out_features + chunk_size - 1) / chunk_size;
-            nchunk1 = (n_tokens + chunk_size - 1) / chunk_size;
+
+        // If chunking is poor for the number of threads, re-chunk by thread
+        // This matches llama.cpp's logic exactly
+        if nchunk0 * nchunk1 < n_threads * 4 {
+            // Distribute thread work across the larger dimension
+            if out_features > n_tokens {
+                nchunk0 = n_threads;
+                nchunk1 = 1;
+            } else {
+                nchunk0 = 1;
+                nchunk1 = n_threads;
+            }
         }
 
         Self {
@@ -1822,13 +1719,13 @@ impl GemmOp {
             quant_type,
             chunk_size,
             nchunk0,
+            nchunk1,
         }
     }
 
     /// Get total number of chunks for this GEMM
     pub fn n_chunks(&self) -> usize {
-        let nchunk1 = (self.n_tokens + self.chunk_size - 1) / self.chunk_size;
-        self.nchunk0 * nchunk1
+        self.nchunk0 * self.nchunk1
     }
 }
 
@@ -1865,166 +1762,89 @@ unsafe fn execute_gemm_chunk(op: &GemmOp, chunk_idx: usize, _tid: usize) {
     let input_ptr = op.input_ptr as *const BlockQ8_K;
 
     // Decode 2D chunk index
-    let nchunk1 = (op.n_tokens + op.chunk_size - 1) / op.chunk_size;
-    let ichunk0 = chunk_idx / nchunk1;
-    let ichunk1 = chunk_idx % nchunk1;
+    let ichunk0 = chunk_idx % op.nchunk0;
+    let ichunk1 = chunk_idx / op.nchunk0;
 
-    // Row range
-    let row_start = ichunk0 * op.chunk_size;
-    let row_end = (row_start + op.chunk_size).min(op.out_features);
-    let n_rows = row_end - row_start;
+    // Row range for this chunk (distributed across nchunk0)
+    let dr0 = (op.out_features + op.nchunk0 - 1) / op.nchunk0;
+    let ir0_start = ichunk0 * dr0;
+    let ir0_end = (ir0_start + dr0).min(op.out_features);
 
-    // Token range
-    let token_start = ichunk1 * op.chunk_size;
-    let token_end = (token_start + op.chunk_size).min(op.n_tokens);
+    // Token range for this chunk (distributed across nchunk1)
+    let dr1 = (op.n_tokens + op.nchunk1 - 1) / op.nchunk1;
+    let ir1_start = ichunk1 * dr1;
+    let ir1_end = (ir1_start + dr1).min(op.n_tokens);
 
     // 16x16 block-tiling for L1 cache reuse
     const BLK_0: usize = 16; // rows per block
     const BLK_1: usize = 16; // tokens per block
 
-    // Temporary buffer to avoid false-sharing
-    let mut tmp: [f32; 32] = [0.0; 32];
+    // Temporary buffer to avoid false-sharing (16x16 = 256 elements)
+    let mut tmp: [f32; BLK_0 * BLK_1] = [0.0; BLK_0 * BLK_1];
 
     // Outer loop: 16 tokens at a time
-    let mut iir1 = token_start;
-    while iir1 < token_end {
-        let ir1_end = (iir1 + BLK_1).min(token_end);
+    let mut iir1 = ir1_start;
+    while iir1 < ir1_end {
+        let ir1_end_block = (iir1 + BLK_1).min(ir1_end);
 
         // Middle loop: 16 rows at a time
-        let mut iir0 = row_start;
-        while iir0 < row_end {
-            let ir0_end = (iir0 + BLK_0).min(row_end);
+        let mut iir0 = ir0_start;
+        while iir0 < ir0_end {
+            let ir0_end_block = (iir0 + BLK_0).min(ir0_end);
 
             // Inner loop: compute 16x16 block
             // Weights are reused across all tokens in this block
-            for token_idx in iir1..ir1_end {
+            for ir1 in iir1..ir1_end_block {
                 let input_slice = std::slice::from_raw_parts(
-                    input_ptr.add(token_idx * op.nb),
+                    input_ptr.add(ir1 * op.nb),
                     op.nb,
                 );
 
-                match op.quant_type {
-                    QuantType::Q4_K => {
-                        let mut ir0 = iir0;
-                        while ir0 + 1 < ir0_end {
-                            let row0: &[BlockQ4_K] = std::slice::from_raw_parts(
-                                weight_ptr.add(ir0 * op.row_stride)
-                                    as *const BlockQ4_K,
-                                op.nb,
-                            );
-                            let row1: &[BlockQ4_K] = std::slice::from_raw_parts(
-                                weight_ptr.add((ir0 + 1) * op.row_stride)
-                                    as *const BlockQ4_K,
-                                op.nb,
-                            );
-                            let (r0, r1) = vec_dot_q4_k_q8_k_2rows_1input(
-                                row0,
-                                row1,
-                                input_slice,
-                            );
-                            tmp[(ir0 - iir0) * 2] = r0;
-                            tmp[(ir0 - iir0) * 2 + 1] = r1;
-                            ir0 += 2;
-                        }
-                        if ir0 < ir0_end {
+                for ir0 in iir0..ir0_end_block {
+                    match op.quant_type {
+                        QuantType::Q4_K => {
                             let row: &[BlockQ4_K] = std::slice::from_raw_parts(
                                 weight_ptr.add(ir0 * op.row_stride)
                                     as *const BlockQ4_K,
                                 op.nb,
                             );
-                            tmp[ir0 - iir0] =
+                            tmp[(ir1 - iir1) * BLK_0 + (ir0 - iir0)] =
                                 vec_dot_q4_k_q8_k(row, input_slice);
                         }
-                    }
-                    QuantType::Q5_K => {
-                        let mut ir0 = iir0;
-                        while ir0 + 1 < ir0_end {
-                            let row0: &[BlockQ5_K] = std::slice::from_raw_parts(
-                                weight_ptr.add(ir0 * op.row_stride)
-                                    as *const BlockQ5_K,
-                                op.nb,
-                            );
-                            let row1: &[BlockQ5_K] = std::slice::from_raw_parts(
-                                weight_ptr.add((ir0 + 1) * op.row_stride)
-                                    as *const BlockQ5_K,
-                                op.nb,
-                            );
-                            let (r0, r1) = vec_dot_q5_k_q8_k_2rows_1input(
-                                row0,
-                                row1,
-                                input_slice,
-                            );
-                            tmp[(ir0 - iir0) * 2] = r0;
-                            tmp[(ir0 - iir0) * 2 + 1] = r1;
-                            ir0 += 2;
-                        }
-                        if ir0 < ir0_end {
+                        QuantType::Q5_K => {
                             let row: &[BlockQ5_K] = std::slice::from_raw_parts(
                                 weight_ptr.add(ir0 * op.row_stride)
                                     as *const BlockQ5_K,
                                 op.nb,
                             );
-                            tmp[ir0 - iir0] =
+                            tmp[(ir1 - iir1) * BLK_0 + (ir0 - iir0)] =
                                 vec_dot_q5_k_q8_k(row, input_slice);
                         }
-                    }
-                    QuantType::Q6_K => {
-                        let mut ir0 = iir0;
-                        while ir0 + 1 < ir0_end {
-                            let row0: &[BlockQ6_K] = std::slice::from_raw_parts(
-                                weight_ptr.add(ir0 * op.row_stride)
-                                    as *const BlockQ6_K,
-                                op.nb,
-                            );
-                            let row1: &[BlockQ6_K] = std::slice::from_raw_parts(
-                                weight_ptr.add((ir0 + 1) * op.row_stride)
-                                    as *const BlockQ6_K,
-                                op.nb,
-                            );
-                            let (r0, r1) = vec_dot_q6_k_q8_k_2rows_1input(
-                                row0,
-                                row1,
-                                input_slice,
-                            );
-                            tmp[(ir0 - iir0) * 2] = r0;
-                            tmp[(ir0 - iir0) * 2 + 1] = r1;
-                            ir0 += 2;
-                        }
-                        if ir0 < ir0_end {
+                        QuantType::Q6_K => {
                             let row: &[BlockQ6_K] = std::slice::from_raw_parts(
                                 weight_ptr.add(ir0 * op.row_stride)
                                     as *const BlockQ6_K,
                                 op.nb,
                             );
-                            tmp[ir0 - iir0] =
+                            tmp[(ir1 - iir1) * BLK_0 + (ir0 - iir0)] =
                                 vec_dot_q6_k_q8_k(row, input_slice);
                         }
-                    }
-                    _ => {
-                        // Fallback: single row
-                        for ir0 in iir0..ir0_end {
-                            let row: &[BlockQ5_K] = std::slice::from_raw_parts(
-                                weight_ptr.add(ir0 * op.row_stride)
-                                    as *const BlockQ5_K,
-                                op.nb,
-                            );
-                            tmp[ir0 - iir0] =
-                                vec_dot_q5_k_q8_k(row, input_slice);
-                        }
+                        _ => {}
                     }
                 }
+            }
 
-                // Store results to output (single write per element)
-                let n_rows_in_block = ir0_end - iir0;
-                for i in 0..n_rows_in_block {
-                    *output_ptr.add(token_idx * op.out_features + iir0 + i) =
-                        tmp[i];
+            // Copy tmp to output
+            for ir1 in iir1..ir1_end_block {
+                let dst_col = output_ptr.add(ir1 * op.out_features + iir0);
+                for ir0 in iir0..ir0_end_block {
+                    *dst_col.add(ir0 - iir0) =
+                        tmp[(ir1 - iir1) * BLK_0 + (ir0 - iir0)];
                 }
             }
 
             iir0 += BLK_0;
         }
-
         iir1 += BLK_1;
     }
 }

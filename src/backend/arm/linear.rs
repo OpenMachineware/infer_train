@@ -485,17 +485,61 @@ pub fn linear_f32_batch(
             quant_buf_q8_k
                 .resize(n_tokens * nb_per_token, unsafe { std::mem::zeroed() });
 
-            // Use sequential quantization to avoid thread pool interference with GEMM
-            // Parallel quantization would cause worker threads to spin-wait,
-            // interfering with GEMM's std::thread::scope threads.
-            // The 0.5ms saved by parallel quantization is not worth the 8ms GEMM slowdown.
-            for token_idx in 0..n_tokens {
-                let in_start = token_idx * in_features;
-                let out_start = token_idx * nb_per_token;
-                quant::quantize_q8_k(
-                    &input[in_start..in_start + in_features],
-                    &mut quant_buf_q8_k[out_start..out_start + nb_per_token],
-                );
+            // Parallel quantization using persistent thread pool
+            if n_threads > 1 && n_tokens >= n_threads {
+                #[repr(C)]
+                struct QuantWorkQ8K {
+                    input_ptr: usize,
+                    buf_ptr: usize,
+                    in_feat: usize,
+                    nb: usize,
+                }
+
+                let work = QuantWorkQ8K {
+                    input_ptr: input.as_ptr() as usize,
+                    buf_ptr: quant_buf_q8_k.as_mut_ptr() as usize,
+                    in_feat: in_features,
+                    nb: nb_per_token,
+                };
+
+                unsafe fn quant_work_fn(
+                    token_idx: usize,
+                    _tid: usize,
+                    data: *const u8,
+                ) {
+                    let work = &*(data as *const QuantWorkQ8K);
+                    let input_slice = std::slice::from_raw_parts(
+                        (work.input_ptr as *const f32)
+                            .add(token_idx * work.in_feat),
+                        work.in_feat,
+                    );
+                    let buf_slice = std::slice::from_raw_parts_mut(
+                        (work.buf_ptr as *mut BlockQ8_K)
+                            .add(token_idx * work.nb),
+                        work.nb,
+                    );
+                    quant::quantize_q8_k(input_slice, buf_slice);
+                }
+
+                unsafe {
+                    crate::backend::thread_pool::parallel_stealing_raw(
+                        n_tokens,
+                        n_threads,
+                        quant_work_fn,
+                        &work as *const _ as *const u8,
+                    );
+                }
+            } else {
+                // Sequential fallback for small batches
+                for token_idx in 0..n_tokens {
+                    let in_start = token_idx * in_features;
+                    let out_start = token_idx * nb_per_token;
+                    quant::quantize_q8_k(
+                        &input[in_start..in_start + in_features],
+                        &mut quant_buf_q8_k
+                            [out_start..out_start + nb_per_token],
+                    );
+                }
             }
 
             match weight_type {

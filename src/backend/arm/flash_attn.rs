@@ -6,6 +6,66 @@
 #[cfg(target_arch = "aarch64")]
 use std::arch::aarch64::*;
 
+/// Fast NEON exp approximation (adapted from llama.cpp/ARM)
+/// Maximum error ~1.5 ULPs, numbers above 88.38 flush to inf, below -103.97 flush to zero
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn neon_expf(x: float32x4_t) -> float32x4_t {
+    let r = vdupq_n_f32(12582912.0); // 0x1.8p23f
+    let z = vfmaq_f32(r, x, vdupq_n_f32(1.442695f32)); // log2(e)
+    let n = vsubq_f32(z, r);
+    let b = vfmsq_f32(
+        vfmsq_f32(x, n, vdupq_n_f32(0.693147f32)), // log(2)
+        n,
+        vdupq_n_f32(2.416_839e-7f32),
+    );
+    let e = vshlq_n_u32(vreinterpretq_u32_f32(z), 23);
+    let k = vreinterpretq_f32_u32(vaddq_u32(
+        e,
+        vreinterpretq_u32_f32(vdupq_n_f32(1.0)),
+    ));
+    let c = vcagtq_f32(n, vdupq_n_f32(126.0));
+    let u = vmulq_f32(b, b);
+
+    // Polynomial approximation
+    let c0 = vdupq_n_f32(0.999892f32);
+    let c1 = vdupq_n_f32(0.499567f32);
+    let c2 = vdupq_n_f32(0.166614f32);
+    let c3 = vdupq_n_f32(0.042003f32);
+    let c4 = vdupq_n_f32(0.008266f32);
+
+    let poly1 = vfmaq_f32(c3, c4, b);
+    let poly2 = vfmaq_f32(c2, poly1, b);
+    let poly3 = vfmaq_f32(c1, poly2, b);
+    let poly4 = vmulq_f32(c0, b);
+    let j = vfmaq_f32(poly4, poly3, u);
+
+    // Fast path: no overflow/underflow
+    let c_mask = vreinterpretq_u64_u32(c);
+    if vaddvq_u64(c_mask) == 0 {
+        return vfmaq_f32(k, j, k);
+    }
+
+    // Handle overflow/underflow
+    let d = vandq_u32(vclezq_f32(n), vdupq_n_u32(2164260864));
+    let s1 = vreinterpretq_f32_u32(vaddq_u32(d, vdupq_n_u32(2130706432)));
+    let s2 = vreinterpretq_f32_u32(vsubq_u32(e, d));
+    vbslq_f32(
+        vcagtq_f32(n, vdupq_n_f32(192.0)),
+        vmulq_f32(s1, s1),
+        vbslq_f32(c, vmulq_f32(vfmaq_f32(s2, s2, j), s1), vfmaq_f32(k, k, j)),
+    )
+}
+
+/// Fast scalar exp using NEON (extracts single element)
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn fast_expf(x: f32) -> f32 {
+    let vec = vdupq_n_f32(x);
+    let result = neon_expf(vec);
+    vgetq_lane_f32(result, 0)
+}
+
 /// FP32 Flash Attention (NEON optimized)
 /// Online softmax: compute Q·K and accumulate V in single pass
 /// No heap allocation - optimized for decode (n_tokens=1)
@@ -113,13 +173,22 @@ pub fn flash_attn_f32(
             let m_scale: f32;
             let k_vs: f32;
 
-            if kq > m {
+            // Use NEON exp for better performance
+            let diff_vec = if kq > m {
                 m = kq;
-                m_scale = (m_old - m).exp();
+                vdupq_n_f32(m_old - m)
+            } else {
+                vdupq_n_f32(kq - m)
+            };
+            let exp_result = neon_expf(diff_vec);
+            let exp_val = vaddvq_f32(exp_result);
+
+            if kq > m_old {
+                m_scale = exp_val;
                 k_vs = 1.0;
             } else {
                 m_scale = 1.0;
-                k_vs = (kq - m).exp();
+                k_vs = exp_val;
             }
 
             // Scale output using NEON
@@ -267,11 +336,11 @@ pub fn flash_attn_f32(
 
         if kq > m {
             m = kq;
-            m_scale = (m_old - m).exp();
+            m_scale = fast_expf(m_old - m);
             k_vs = 1.0;
         } else {
             m_scale = 1.0;
-            k_vs = (kq - m).exp();
+            k_vs = fast_expf(kq - m);
         }
 
         for d in 0..head_dim {
@@ -414,13 +483,22 @@ pub fn flash_attn_q8_0(
             let m_scale: f32;
             let k_vs: f32;
 
-            if kq > m {
+            // Use NEON exp for better performance
+            let diff_vec = if kq > m {
                 m = kq;
-                m_scale = (m_old - m).exp();
+                vdupq_n_f32(m_old - m)
+            } else {
+                vdupq_n_f32(kq - m)
+            };
+            let exp_result = neon_expf(diff_vec);
+            let exp_val = vaddvq_f32(exp_result);
+
+            if kq > m_old {
+                m_scale = exp_val;
                 k_vs = 1.0;
             } else {
                 m_scale = 1.0;
-                k_vs = (kq - m).exp();
+                k_vs = exp_val;
             }
 
             // Scale output
@@ -538,11 +616,11 @@ pub fn flash_attn_q8_0(
 
         if kq > m {
             m = kq;
-            m_scale = (m_old - m).exp();
+            m_scale = fast_expf(m_old - m);
             k_vs = 1.0;
         } else {
             m_scale = 1.0;
-            k_vs = (kq - m).exp();
+            k_vs = fast_expf(kq - m);
         }
 
         // Scale output
@@ -708,11 +786,11 @@ pub fn flash_attn_q8_0_optimized(
 
                     if kq > m {
                         m = kq;
-                        m_scale = (m_old - m).exp();
+                        m_scale = fast_expf(m_old - m);
                         k_vs = 1.0;
                     } else {
                         m_scale = 1.0;
-                        k_vs = (kq - m).exp();
+                        k_vs = fast_expf(kq - m);
                     }
 
                     // Scale existing output
@@ -868,11 +946,11 @@ pub fn flash_attn_tiled(
 
                             if kq > M[iq] {
                                 M[iq] = kq;
-                                m_scale = (m_old - M[iq]).exp();
+                                m_scale = fast_expf(m_old - M[iq]);
                                 k_vs = 1.0;
                             } else {
                                 m_scale = 1.0;
-                                k_vs = (kq - M[iq]).exp();
+                                k_vs = fast_expf(kq - M[iq]);
                             }
 
                             // Scale existing accumulator
@@ -1038,11 +1116,11 @@ pub fn flash_attn_tiled(
 
                         if kq > M[iq] {
                             M[iq] = kq;
-                            m_scale = (m_old - M[iq]).exp();
+                            m_scale = fast_expf(m_old - M[iq]);
                             k_vs = 1.0;
                         } else {
                             m_scale = 1.0;
-                            k_vs = (kq - M[iq]).exp();
+                            k_vs = fast_expf(kq - M[iq]);
                         }
 
                         // Scale existing accumulator
@@ -1291,11 +1369,11 @@ pub fn flash_attn_causal_tiled(
 
                         if kq > M[iq] {
                             M[iq] = kq;
-                            m_scale = (m_old - M[iq]).exp();
+                            m_scale = fast_expf(m_old - M[iq]);
                             k_vs = 1.0;
                         } else {
                             m_scale = 1.0;
-                            k_vs = (kq - M[iq]).exp();
+                            k_vs = fast_expf(kq - M[iq]);
                         }
 
                         // Scale existing accumulator and add V
@@ -1552,9 +1630,16 @@ fn flash_attn_causal_tiled_direct(
             let mut M: [f32; Q_TILE_SZ] = [f32::NEG_INFINITY; Q_TILE_SZ];
             let mut S: [f32; Q_TILE_SZ] = [0.0; Q_TILE_SZ];
 
-            // VKQ accumulator - allocate on heap
-            let mut VKQ: Vec<Vec<f32>> =
-                (0..tile_q).map(|_| vec![0.0f32; head_dim]).collect();
+            // VKQ accumulator - use fixed-size arrays to avoid heap allocation
+            // For head_dim <= 128, use fixed-size array on stack
+            let mut VKQ_fixed: [[f32; 128]; Q_TILE_SZ] =
+                [[0.0; 128]; Q_TILE_SZ];
+            // For larger head_dim, we still need heap allocation
+            let mut VKQ_large: Vec<Vec<f32>> = if head_dim > 128 {
+                (0..tile_q).map(|_| vec![0.0f32; head_dim]).collect()
+            } else {
+                Vec::new()
+            };
 
             // Maximum KV length for this tile
             let max_kv_for_tile = kv_offset + iq_end;
@@ -1624,18 +1709,23 @@ fn flash_attn_causal_tiled_direct(
 
                         if kq > M[iq] {
                             M[iq] = kq;
-                            m_scale = (m_old - M[iq]).exp();
+                            m_scale = fast_expf(m_old - M[iq]);
                             k_vs = 1.0;
                         } else {
                             m_scale = 1.0;
-                            k_vs = (kq - M[iq]).exp();
+                            k_vs = fast_expf(kq - M[iq]);
                         }
 
                         let v_ptr = v_cache.as_ptr().add(ikv * head_dim);
                         let m_scale_vec = vdupq_n_f32(m_scale);
                         let k_vs_vec = vdupq_n_f32(k_vs);
 
-                        let out_ptr = VKQ[iq].as_mut_ptr();
+                        // Get pointer to VKQ row (use fixed or large based on head_dim)
+                        let out_ptr = if head_dim <= 128 {
+                            VKQ_fixed[iq].as_mut_ptr()
+                        } else {
+                            VKQ_large[iq].as_mut_ptr()
+                        };
 
                         let mut d = 0;
                         while d < np {
@@ -1686,8 +1776,17 @@ fn flash_attn_causal_tiled_direct(
                             d += 16;
                         }
                         for j in np..head_dim {
-                            VKQ[iq][j] =
-                                VKQ[iq][j] * m_scale + *v_ptr.add(j) * k_vs;
+                            let val = if head_dim <= 128 {
+                                VKQ_fixed[iq][j]
+                            } else {
+                                VKQ_large[iq][j]
+                            };
+                            let new_val = val * m_scale + *v_ptr.add(j) * k_vs;
+                            if head_dim <= 128 {
+                                VKQ_fixed[iq][j] = new_val;
+                            } else {
+                                VKQ_large[iq][j] = new_val;
+                            }
                         }
 
                         S[iq] = S[iq] * m_scale + k_vs;
@@ -1703,21 +1802,28 @@ fn flash_attn_causal_tiled_direct(
                         output.as_mut_ptr().add((iq_start + iq) * head_dim);
                     let inv_s_vec = vdupq_n_f32(inv_s);
 
+                    // Get pointer to VKQ row
+                    let vkq_ptr = if head_dim <= 128 {
+                        VKQ_fixed[iq].as_ptr()
+                    } else {
+                        VKQ_large[iq].as_ptr()
+                    };
+
                     let mut d = 0;
                     while d < np {
-                        let out0 = vld1q_f32(VKQ[iq].as_ptr().add(d));
+                        let out0 = vld1q_f32(vkq_ptr.add(d));
                         vst1q_f32(out_ptr.add(d), vmulq_f32(out0, inv_s_vec));
-                        let out1 = vld1q_f32(VKQ[iq].as_ptr().add(d + 4));
+                        let out1 = vld1q_f32(vkq_ptr.add(d + 4));
                         vst1q_f32(
                             out_ptr.add(d + 4),
                             vmulq_f32(out1, inv_s_vec),
                         );
-                        let out2 = vld1q_f32(VKQ[iq].as_ptr().add(d + 8));
+                        let out2 = vld1q_f32(vkq_ptr.add(d + 8));
                         vst1q_f32(
                             out_ptr.add(d + 8),
                             vmulq_f32(out2, inv_s_vec),
                         );
-                        let out3 = vld1q_f32(VKQ[iq].as_ptr().add(d + 12));
+                        let out3 = vld1q_f32(vkq_ptr.add(d + 12));
                         vst1q_f32(
                             out_ptr.add(d + 12),
                             vmulq_f32(out3, inv_s_vec),
@@ -1725,7 +1831,12 @@ fn flash_attn_causal_tiled_direct(
                         d += 16;
                     }
                     for j in np..head_dim {
-                        *out_ptr.add(j) = VKQ[iq][j] * inv_s;
+                        let val = if head_dim <= 128 {
+                            VKQ_fixed[iq][j]
+                        } else {
+                            VKQ_large[iq][j]
+                        };
+                        *out_ptr.add(j) = val * inv_s;
                     }
                 }
             }
@@ -1870,11 +1981,11 @@ pub fn flash_attn_q8_0_multihead(
 
                 if kq > M[h] {
                     M[h] = kq;
-                    m_scale = (m_old - M[h]).exp();
+                    m_scale = fast_expf(m_old - M[h]);
                     k_vs = 1.0;
                 } else {
                     m_scale = 1.0;
-                    k_vs = (kq - M[h]).exp();
+                    k_vs = fast_expf(kq - M[h]);
                 }
 
                 // Scale existing output
