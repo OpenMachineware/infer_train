@@ -282,7 +282,8 @@ impl ForwardExecutor {
             (0..config.n_layers).map(LayerWeightNames::new).collect();
 
         // Pre-allocate batch buffers for max batch size
-        let max_batch = 64;
+        // Use 512 as default max_batch to avoid resize during prefill
+        let max_batch = 512.min(config.context_length);
         let batch_q =
             vec![0.0f32; max_batch * config.n_heads * config.head_dim()];
         let batch_k =
@@ -1454,13 +1455,28 @@ impl ForwardExecutor {
         );
         self.time_op("attention", t_attn.elapsed().as_micros() as u64);
 
-        // Batch output projection
-        let t_o = std::time::Instant::now();
-        self.linear_batch(
+        // Batch output projection - use optimized graph path
+        // Quantize attention output first
+        let o_proj_quant_type =
+            self.get_weight_quant_type(&weights.attn_output);
+        let t_o_quant = std::time::Instant::now();
+        quantize_input_batch(
             attn_output,
+            hidden_size,
             n_tokens,
-            &weights.attn_output,
-            attn_out,
+            o_proj_quant_type,
+            &mut self.quant_buf_batch,
+        )?;
+        self.time_op("o_proj_quant", t_o_quant.elapsed().as_micros() as u64);
+        let o_proj_quant_format = self.quant_buf_batch.active;
+
+        let t_o = std::time::Instant::now();
+        self.linear_gemm_batch_graph(
+            o_proj_quant_format,
+            hidden_size,
+            n_tokens,
+            &[&weights.attn_output],
+            &mut [attn_out],
         )?;
         self.time_op("o_proj", t_o.elapsed().as_micros() as u64);
 
@@ -1512,9 +1528,32 @@ impl ForwardExecutor {
         }
         self.time_op("swiglu", t_swiglu.elapsed().as_micros() as u64);
 
-        // Batch Down projection
+        // Batch Down projection - use optimized graph path
+        // Quantize gate output (intermediate_size dimension)
+        let down_proj_quant_type =
+            self.get_weight_quant_type(&weights.ffn_down);
+        let t_down_quant = std::time::Instant::now();
+        quantize_input_batch(
+            gate,
+            intermediate_size,
+            n_tokens,
+            down_proj_quant_type,
+            &mut self.quant_buf_batch,
+        )?;
+        self.time_op(
+            "down_proj_quant",
+            t_down_quant.elapsed().as_micros() as u64,
+        );
+        let down_proj_quant_format = self.quant_buf_batch.active;
+
         let t_down = std::time::Instant::now();
-        self.linear_batch(gate, n_tokens, &weights.ffn_down, ffn_out)?;
+        self.linear_gemm_batch_graph(
+            down_proj_quant_format,
+            intermediate_size,
+            n_tokens,
+            &[&weights.ffn_down],
+            &mut [ffn_out],
+        )?;
         self.time_op("down_proj", t_down.elapsed().as_micros() as u64);
 
         // Batch residual
@@ -2024,12 +2063,11 @@ impl ForwardExecutor {
         );
 
         // Execute with barrier synchronization
+        // Note: execute() is synchronous (spin-waits for completion), so gemm_ops
+        // can be safely dropped after this call returns
         unsafe {
             self.graph_executor.execute(&[graph_op]);
         }
-
-        // Prevent Vec from being dropped while executor might still reference it
-        std::mem::forget(gemm_ops);
 
         Ok(())
     }
