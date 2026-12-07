@@ -12,7 +12,7 @@ use crate::types::{
 
 use super::vec_dot::{
     has_mmla, vec_dot_iq4_xs_q8_k, vec_dot_q4_0_q8_0, vec_dot_q4_k_q8_k,
-    vec_dot_q4_k_q8_k_2rows_1input, vec_dot_q5_k_q8_k,
+    vec_dot_q4_k_q8_k_2rows, vec_dot_q4_k_q8_k_2rows_1input, vec_dot_q5_k_q8_k,
     vec_dot_q5_k_q8_k_2rows_1input, vec_dot_q6_k_q8_k,
     vec_dot_q6_k_q8_k_2rows_1input, vec_dot_q6_k_q8_k_2rows_1input_mmla,
 };
@@ -1853,6 +1853,20 @@ unsafe fn execute_gemm_chunk(op: &GemmOp, chunk_idx: usize, _tid: usize) {
                         // Process two rows at a time for better memory bandwidth
                         let mut ir0 = iir0;
                         while ir0 + 1 < ir0_end_block {
+                            // Prefetch weight rows ahead of time
+                            if ir0 + 3 < ir0_end_block {
+                                use std::arch::asm;
+                                let prefetch_ptr =
+                                    weight_ptr.add((ir0 + 2) * op.row_stride);
+                                unsafe {
+                                    asm!(
+                                        "prfm pldl1keep, [{0}]",
+                                        "prfm pldl1keep, [{0}, #64]",
+                                        in(reg) prefetch_ptr,
+                                        options(nomem, preserves_flags)
+                                    );
+                                }
+                            }
                             let row0: &[BlockQ4_K] = std::slice::from_raw_parts(
                                 weight_ptr.add(ir0 * op.row_stride)
                                     as *const BlockQ4_K,
@@ -1933,6 +1947,20 @@ unsafe fn execute_gemm_chunk(op: &GemmOp, chunk_idx: usize, _tid: usize) {
                         // Process two rows at a time for better memory bandwidth
                         let mut ir0 = iir0;
                         while ir0 + 1 < ir0_end_block {
+                            // Prefetch weight rows ahead of time
+                            if ir0 + 3 < ir0_end_block {
+                                use std::arch::asm;
+                                let prefetch_ptr =
+                                    weight_ptr.add((ir0 + 2) * op.row_stride);
+                                unsafe {
+                                    asm!(
+                                        "prfm pldl1keep, [{0}]",
+                                        "prfm pldl1keep, [{0}, #64]",
+                                        in(reg) prefetch_ptr,
+                                        options(nomem, preserves_flags)
+                                    );
+                                }
+                            }
                             let row0: &[BlockQ6_K] = std::slice::from_raw_parts(
                                 weight_ptr.add(ir0 * op.row_stride)
                                     as *const BlockQ6_K,
