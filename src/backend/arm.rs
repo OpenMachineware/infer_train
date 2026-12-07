@@ -10,12 +10,18 @@ pub mod fused_ffn;
 pub mod gemm;
 pub mod gemv;
 pub mod gemv_k_extent;
+pub mod interleaved_gemm;
+
 pub mod linear;
 pub mod quant;
+pub mod repack;
 pub mod rms_norm;
 pub mod rope;
 pub mod softmax;
 pub mod vec_dot;
+
+// Re-export commonly used types
+pub use rope::RopeTables;
 
 use crate::backend::{Backend, TensorRef, TensorRefMut};
 use crate::types::*;

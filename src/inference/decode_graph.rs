@@ -5,7 +5,7 @@
 // Eliminates per-GEMV thread sync overhead for single-token generation
 
 use crate::backend::thread_pool::{GraphExecutor, GraphOp};
-use crate::types::{BlockQ8_K, QK_K};
+use crate::types::BlockQ8_K;
 
 /// GEMV operation data for graph execution
 /// Using separate structs for different quantization types to avoid dynamic dispatch

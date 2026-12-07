@@ -371,3 +371,284 @@ mod tests {
         assert!((output[0] - 1.0).abs() > 0.1);
     }
 }
+
+// ============================================================================
+// Optimized batch RoPE with precomputed cos/sin tables
+// ============================================================================
+
+/// Precomputed RoPE cos/sin tables for a range of positions
+/// This avoids expensive powf and trig calculations in the hot path
+pub struct RopeTables {
+    /// Cosine values: [max_pos][half_dim]
+    pub cos: Vec<Vec<f32>>,
+    /// Sine values: [max_pos][half_dim]
+    pub sin: Vec<Vec<f32>>,
+    /// Frequency values: [half_dim]
+    pub freqs: Vec<f32>,
+    pub half_dim: usize,
+}
+
+impl RopeTables {
+    /// Precompute RoPE tables for a range of positions
+    pub fn new(max_pos: usize, n_dims: usize, freq_base: f32) -> Self {
+        let half_dim = n_dims / 2;
+        let mut freqs = vec![0.0f32; half_dim];
+
+        // Precompute frequencies
+        for i in 0..half_dim {
+            freqs[i] = freq_base.powf(-2.0 * i as f32 / n_dims as f32);
+        }
+
+        // Precompute cos/sin for each position
+        let mut cos = vec![vec![0.0f32; half_dim]; max_pos];
+        let mut sin = vec![vec![0.0f32; half_dim]; max_pos];
+
+        for pos in 0..max_pos {
+            for i in 0..half_dim {
+                let theta = pos as f32 * freqs[i];
+                cos[pos][i] = theta.cos();
+                sin[pos][i] = theta.sin();
+            }
+        }
+
+        Self { cos, sin, freqs, half_dim }
+    }
+}
+
+/// Fast in-place RoPE using precomputed tables (NEON optimized)
+#[cfg(target_arch = "aarch64")]
+pub fn rope_f32_inplace_fast(
+    x: &mut [f32],
+    pos: usize,
+    n_dims: usize,
+    head_dim: usize,
+    tables: &RopeTables,
+) {
+    let n = x.len();
+    let n_heads = n / head_dim;
+    let half_dim = n_dims / 2;
+
+    // Bounds check
+    if pos >= tables.cos.len() {
+        // Fall back to standard computation
+        let freq_base = 10000.0f32; // Default
+        rope_f32_inplace(x, pos, n_dims, head_dim, freq_base);
+        return;
+    }
+
+    let cos_table = &tables.cos[pos];
+    let sin_table = &tables.sin[pos];
+
+    unsafe {
+        // Process all heads
+        for h in 0..n_heads {
+            let offset = h * head_dim;
+
+            // Process 4 pairs at a time using NEON
+            let mut i = 0;
+            while i + 3 < half_dim {
+                let idx0 = offset + i;
+                let idx1 = offset + i + half_dim;
+
+                // Load cos/sin values
+                let cos_v = vld1q_f32(cos_table.as_ptr().add(i));
+                let sin_v = vld1q_f32(sin_table.as_ptr().add(i));
+
+                // Load x values (interleaved access pattern)
+                let x0 = vld1q_f32(x.as_ptr().add(idx0));
+                let x1 = vld1q_f32(x.as_ptr().add(idx1));
+
+                // Compute rotation:
+                // out0 = x0 * cos - x1 * sin
+                // out1 = x0 * sin + x1 * cos
+                let out0 =
+                    vsubq_f32(vmulq_f32(x0, cos_v), vmulq_f32(x1, sin_v));
+                let out1 =
+                    vaddq_f32(vmulq_f32(x0, sin_v), vmulq_f32(x1, cos_v));
+
+                vst1q_f32(x.as_mut_ptr().add(idx0), out0);
+                vst1q_f32(x.as_mut_ptr().add(idx1), out1);
+
+                i += 4;
+            }
+
+            // Handle remainder
+            for j in i..half_dim {
+                let idx0 = offset + j;
+                let idx1 = offset + j + half_dim;
+
+                let c = cos_table[j];
+                let s = sin_table[j];
+                let x0 = x[idx0];
+                let x1 = x[idx1];
+
+                x[idx0] = x0 * c - x1 * s;
+                x[idx1] = x0 * s + x1 * c;
+            }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+pub fn rope_f32_inplace_fast(
+    x: &mut [f32],
+    pos: usize,
+    n_dims: usize,
+    head_dim: usize,
+    tables: &RopeTables,
+) {
+    let n = x.len();
+    let n_heads = n / head_dim;
+    let half_dim = n_dims / 2;
+
+    if pos >= tables.cos.len() {
+        let freq_base = 10000.0f32;
+        rope_f32_inplace(x, pos, n_dims, head_dim, freq_base);
+        return;
+    }
+
+    let cos_table = &tables.cos[pos];
+    let sin_table = &tables.sin[pos];
+
+    for h in 0..n_heads {
+        let offset = h * head_dim;
+
+        for i in 0..half_dim {
+            let idx0 = offset + i;
+            let idx1 = offset + i + half_dim;
+
+            let c = cos_table[i];
+            let s = sin_table[i];
+            let x0 = x[idx0];
+            let x1 = x[idx1];
+
+            x[idx0] = x0 * c - x1 * s;
+            x[idx1] = x0 * s + x1 * c;
+        }
+    }
+}
+
+/// Batch RoPE for multiple tokens with position offsets (NEON optimized)
+#[cfg(target_arch = "aarch64")]
+pub fn rope_batch_inplace(
+    x: &mut [f32],
+    pos_offset: usize,
+    n_tokens: usize,
+    n_heads: usize,
+    head_dim: usize,
+    n_dims: usize,
+    tables: &RopeTables,
+) {
+    let half_dim = n_dims / 2;
+
+    for token_idx in 0..n_tokens {
+        let pos = pos_offset + token_idx;
+        let token_offset = token_idx * n_heads * head_dim;
+
+        // Check if position is in range
+        if pos >= tables.cos.len() {
+            // Fall back to standard
+            for h in 0..n_heads {
+                let offset = token_offset + h * head_dim;
+                for i in 0..half_dim {
+                    let idx0 = offset + i;
+                    let idx1 = offset + i + half_dim;
+                    let freq =
+                        10000.0_f32.powf(-2.0 * i as f32 / n_dims as f32);
+                    let theta = pos as f32 * freq;
+                    let c = theta.cos();
+                    let s = theta.sin();
+                    let x0 = x[idx0];
+                    let x1 = x[idx1];
+                    x[idx0] = x0 * c - x1 * s;
+                    x[idx1] = x0 * s + x1 * c;
+                }
+            }
+            continue;
+        }
+
+        let cos_table = &tables.cos[pos];
+        let sin_table = &tables.sin[pos];
+
+        unsafe {
+            // Process all heads for this token
+            for h in 0..n_heads {
+                let offset = token_offset + h * head_dim;
+
+                let mut i = 0;
+                while i + 3 < half_dim {
+                    let idx0 = offset + i;
+                    let idx1 = offset + i + half_dim;
+
+                    let cos_v = vld1q_f32(cos_table.as_ptr().add(i));
+                    let sin_v = vld1q_f32(sin_table.as_ptr().add(i));
+
+                    let x0 = vld1q_f32(x.as_ptr().add(idx0));
+                    let x1 = vld1q_f32(x.as_ptr().add(idx1));
+
+                    let out0 =
+                        vsubq_f32(vmulq_f32(x0, cos_v), vmulq_f32(x1, sin_v));
+                    let out1 =
+                        vaddq_f32(vmulq_f32(x0, sin_v), vmulq_f32(x1, cos_v));
+
+                    vst1q_f32(x.as_mut_ptr().add(idx0), out0);
+                    vst1q_f32(x.as_mut_ptr().add(idx1), out1);
+
+                    i += 4;
+                }
+
+                // Remainder
+                for j in i..half_dim {
+                    let idx0 = offset + j;
+                    let idx1 = offset + j + half_dim;
+                    let c = cos_table[j];
+                    let s = sin_table[j];
+                    let x0 = x[idx0];
+                    let x1 = x[idx1];
+                    x[idx0] = x0 * c - x1 * s;
+                    x[idx1] = x0 * s + x1 * c;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+pub fn rope_batch_inplace(
+    x: &mut [f32],
+    pos_offset: usize,
+    n_tokens: usize,
+    n_heads: usize,
+    head_dim: usize,
+    n_dims: usize,
+    tables: &RopeTables,
+) {
+    let half_dim = n_dims / 2;
+
+    for token_idx in 0..n_tokens {
+        let pos = pos_offset + token_idx;
+        let token_offset = token_idx * n_heads * head_dim;
+
+        if pos >= tables.cos.len() {
+            continue;
+        }
+
+        let cos_table = &tables.cos[pos];
+        let sin_table = &tables.sin[pos];
+
+        for h in 0..n_heads {
+            let offset = token_offset + h * head_dim;
+
+            for i in 0..half_dim {
+                let idx0 = offset + i;
+                let idx1 = offset + i + half_dim;
+                let c = cos_table[i];
+                let s = sin_table[i];
+                let x0 = x[idx0];
+                let x1 = x[idx1];
+                x[idx0] = x0 * c - x1 * s;
+                x[idx1] = x0 * s + x1 * c;
+            }
+        }
+    }
+}

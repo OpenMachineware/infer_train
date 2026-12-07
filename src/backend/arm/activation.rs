@@ -159,6 +159,41 @@ pub fn swiglu_f32(gate: &[f32], up: &[f32], output: &mut [f32]) {
     unsafe { swiglu_f32_neon(gate, up, output) };
 }
 
+/// In-place SwiGLU: gate = silu(gate) * up
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+pub unsafe fn swiglu_f32_inplace_neon(gate: &mut [f32], up: &[f32]) {
+    let n = gate.len();
+    let chunks = n / 4;
+    let one = vdupq_n_f32(1.0);
+
+    for i in 0..chunks {
+        let gate_i = vld1q_f32(gate.as_ptr().add(i * 4));
+        let up_i = vld1q_f32(up.as_ptr().add(i * 4));
+
+        let neg_gate = vnegq_f32(gate_i);
+        let exp_neg_gate = neon_expf(neg_gate);
+        let denom = vaddq_f32(one, exp_neg_gate);
+        let silu = vdivq_f32(gate_i, denom);
+        let result = vmulq_f32(silu, up_i);
+
+        vst1q_f32(gate.as_mut_ptr().add(i * 4), result);
+    }
+
+    // Handle remainder
+    for i in (chunks * 4)..n {
+        let exp_val = fast_expf(-gate[i]);
+        let silu = gate[i] / (1.0 + exp_val);
+        gate[i] = silu * up[i];
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+pub fn swiglu_f32_inplace(gate: &mut [f32], up: &[f32]) {
+    debug_assert_eq!(gate.len(), up.len());
+    unsafe { swiglu_f32_inplace_neon(gate, up) };
+}
+
 // Fallback scalar implementations
 #[cfg(not(target_arch = "aarch64"))]
 pub fn silu_f32(x: &[f32], output: &mut [f32]) {
@@ -186,6 +221,16 @@ pub fn swiglu_f32(gate: &[f32], up: &[f32], output: &mut [f32]) {
     for i in 0..n {
         let silu = gate[i] / (1.0 + (-gate[i]).exp());
         output[i] = silu * up[i];
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+pub fn swiglu_f32_inplace(gate: &mut [f32], up: &[f32]) {
+    debug_assert_eq!(gate.len(), up.len());
+
+    for i in 0..gate.len() {
+        let silu = gate[i] / (1.0 + (-gate[i]).exp());
+        gate[i] = silu * up[i];
     }
 }
 

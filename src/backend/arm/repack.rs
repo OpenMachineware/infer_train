@@ -6,7 +6,10 @@
 //
 // Benefit: GEMM reads 8 columns of weights at once, computes 8 columns of output, 8x weight reuse
 
-use crate::types::{BlockQ4_K, BlockQ4_Kx8, BlockQ5_K, BlockQ5_Kx8, BlockQ6_K, BlockQ6_Kx8, BlockQ8_K, BlockQ8_Kx4, QK_K};
+use crate::types::{
+    BlockQ4_K, BlockQ4_Kx8, BlockQ5_K, BlockQ5_Kx8, BlockQ6_K, BlockQ6_Kx8,
+    BlockQ8_K, BlockQ8_Kx4, QK_K,
+};
 
 /// Convert 8 BlockQ5_K to 1 BlockQ5_Kx8
 ///
@@ -40,8 +43,9 @@ pub fn repack_q5_k_to_x8(input: &[BlockQ5_K; 8]) -> BlockQ5_Kx8 {
         let src_offset = (i / 8) * INTERLEAVE_BLOCK;
         let dst_offset = i * INTERLEAVE_BLOCK;
 
-        out.qs[dst_offset..dst_offset + INTERLEAVE_BLOCK]
-            .copy_from_slice(&input[src_id].qs[src_offset..src_offset + INTERLEAVE_BLOCK]);
+        out.qs[dst_offset..dst_offset + INTERLEAVE_BLOCK].copy_from_slice(
+            &input[src_id].qs[src_offset..src_offset + INTERLEAVE_BLOCK],
+        );
     }
 
     // 3. Interleave qh data - following llama.cpp
@@ -51,8 +55,9 @@ pub fn repack_q5_k_to_x8(input: &[BlockQ5_K; 8]) -> BlockQ5_Kx8 {
         let src_offset = (i / 8) * INTERLEAVE_BLOCK;
         let dst_offset = i * INTERLEAVE_BLOCK;
 
-        out.qh[dst_offset..dst_offset + INTERLEAVE_BLOCK]
-            .copy_from_slice(&input[src_id].qh[src_offset..src_offset + INTERLEAVE_BLOCK]);
+        out.qh[dst_offset..dst_offset + INTERLEAVE_BLOCK].copy_from_slice(
+            &input[src_id].qh[src_offset..src_offset + INTERLEAVE_BLOCK],
+        );
     }
 
     // 4. Repack scales - following llama.cpp exactly
@@ -66,16 +71,16 @@ pub fn repack_q5_k_to_x8(input: &[BlockQ5_K; 8]) -> BlockQ5_Kx8 {
             m[j] = input[j].scales[i + 4] & 63;
         }
 
-        out.scales[i * 12]      = (s[0] & 63) + ((s[4] & 48) << 2);
-        out.scales[i * 12 + 1]  = (s[1] & 63) + ((s[5] & 48) << 2);
-        out.scales[i * 12 + 2]  = (s[2] & 63) + ((s[6] & 48) << 2);
-        out.scales[i * 12 + 3]  = (s[3] & 63) + ((s[7] & 48) << 2);
-        out.scales[i * 12 + 4]  = (m[0] & 63) + ((m[4] & 48) << 2);
-        out.scales[i * 12 + 5]  = (m[1] & 63) + ((m[5] & 48) << 2);
-        out.scales[i * 12 + 6]  = (m[2] & 63) + ((m[6] & 48) << 2);
-        out.scales[i * 12 + 7]  = (m[3] & 63) + ((m[7] & 48) << 2);
-        out.scales[i * 12 + 8]  = (s[4] & 15) + ((m[4] & 15) << 4);
-        out.scales[i * 12 + 9]  = (s[5] & 15) + ((m[5] & 15) << 4);
+        out.scales[i * 12] = (s[0] & 63) + ((s[4] & 48) << 2);
+        out.scales[i * 12 + 1] = (s[1] & 63) + ((s[5] & 48) << 2);
+        out.scales[i * 12 + 2] = (s[2] & 63) + ((s[6] & 48) << 2);
+        out.scales[i * 12 + 3] = (s[3] & 63) + ((s[7] & 48) << 2);
+        out.scales[i * 12 + 4] = (m[0] & 63) + ((m[4] & 48) << 2);
+        out.scales[i * 12 + 5] = (m[1] & 63) + ((m[5] & 48) << 2);
+        out.scales[i * 12 + 6] = (m[2] & 63) + ((m[6] & 48) << 2);
+        out.scales[i * 12 + 7] = (m[3] & 63) + ((m[7] & 48) << 2);
+        out.scales[i * 12 + 8] = (s[4] & 15) + ((m[4] & 15) << 4);
+        out.scales[i * 12 + 9] = (s[5] & 15) + ((m[5] & 15) << 4);
         out.scales[i * 12 + 10] = (s[6] & 15) + ((m[6] & 15) << 4);
         out.scales[i * 12 + 11] = (s[7] & 15) + ((m[7] & 15) << 4);
     }
@@ -88,9 +93,11 @@ pub fn repack_q5_k_to_x8(input: &[BlockQ5_K; 8]) -> BlockQ5_Kx8 {
 
         for j in 0..8 {
             // scales[i] high 2 bits (bits 6-7) + scales[i+8] low 4 bits (bits 0-3)
-            s[j] = ((input[j].scales[i] & 192) >> 2) | (input[j].scales[i + 8] & 15);
+            s[j] = ((input[j].scales[i] & 192) >> 2)
+                | (input[j].scales[i + 8] & 15);
             // scales[i+4] high 2 bits (bits 6-7) + scales[i+8] high 4 bits (bits 4-7)
-            m[j] = ((input[j].scales[i + 4] & 192) >> 2) | ((input[j].scales[i + 8] & 240) >> 4);
+            m[j] = ((input[j].scales[i + 4] & 192) >> 2)
+                | ((input[j].scales[i + 8] & 240) >> 4);
         }
 
         out.scales[i * 12 + 48] = (s[0] & 63) + ((s[4] & 48) << 2);
@@ -121,9 +128,16 @@ pub fn repack_q5_k_to_x8(input: &[BlockQ5_K; 8]) -> BlockQ5_Kx8 {
 /// - Interleaved weight data
 ///
 /// Note: out_features must be a multiple of 8
-pub fn repack_weight_q5_k(weight: &[BlockQ5_K], out_features: usize, in_features: usize) -> Vec<BlockQ5_Kx8> {
+pub fn repack_weight_q5_k(
+    weight: &[BlockQ5_K],
+    out_features: usize,
+    in_features: usize,
+) -> Vec<BlockQ5_Kx8> {
     let nb = in_features / QK_K;
-    assert!(out_features % 8 == 0, "out_features must be multiple of 8 for interleaved format");
+    assert!(
+        out_features % 8 == 0,
+        "out_features must be multiple of 8 for interleaved format"
+    );
     assert!(nb > 0, "in_features must be multiple of QK_K");
 
     let n_interleaved = out_features / 8;
@@ -136,7 +150,8 @@ pub fn repack_weight_q5_k(weight: &[BlockQ5_K], out_features: usize, in_features
         // Process each block in K direction
         for k_block in 0..nb {
             // Collect 8 BlockQ5_K
-            let mut input_blocks: [BlockQ5_K; 8] = unsafe { std::mem::zeroed() };
+            let mut input_blocks: [BlockQ5_K; 8] =
+                unsafe { std::mem::zeroed() };
             for i in 0..8 {
                 let row_idx = row_start + i;
                 let block_idx = row_idx * nb + k_block;
@@ -153,43 +168,49 @@ pub fn repack_weight_q5_k(weight: &[BlockQ5_K], out_features: usize, in_features
 
 /// Convert 4 BlockQ8_K to 1 BlockQ8_Kx4
 ///
-/// Follows llama.cpp's ggml_quantize_mat_q8_K_4x1_generic implementation
-/// Element-wise interleaving:
-/// - qs[0] = input[0].qs[0]
-/// - qs[1] = input[1].qs[0]
-/// - qs[2] = input[2].qs[0]
-/// - qs[3] = input[3].qs[0]
-/// - qs[4] = input[0].qs[1]
+/// Follows llama.cpp's ggml_quantize_mat_q8_K_4x4_generic implementation
+/// with blck_size_interleave = 4 (not 8!)
+///
+/// Element-wise interleaving with groups of 4:
+/// - qs[0..3] = token 0 elements 0-3
+/// - qs[4..7] = token 1 elements 0-3
+/// - qs[8..11] = token 2 elements 0-3
+/// - qs[12..15] = token 3 elements 0-3
+/// - qs[16..19] = token 0 elements 4-7
 /// - ...
+///
+/// This layout is required for NEON vdotq_laneq_s32 which broadcasts
+/// 4-byte lanes - each lane must contain one token's elements.
 #[inline]
 pub fn repack_q8_k_to_x4(input: &[BlockQ8_K; 4]) -> BlockQ8_Kx4 {
-    let mut out = BlockQ8_Kx4 {
-        d: [0.0f32; 4],
-        qs: [0i8; 1024],
-        bsums: [0i16; 64],
-    };
+    let mut out =
+        BlockQ8_Kx4 { d: [0.0f32; 4], qs: [0i8; 1024], bsums: [0i16; 64] };
 
     // Copy scales
     for i in 0..4 {
         out.d[i] = input[i].d;
     }
 
-    // Interleave qs data - element-wise
-    // out.qs[j] = input[j % 4].qs[j / 4]
+    // Interleave qs data - follows llama.cpp's ggml_quantize_mat_q8_K_4x4_generic:
+    // For blck_size_interleave = 4:
+    // src_offset = (j / 16) * 4 + (j % 4)  - element index
+    // src_id = (j % 16) / 4                  - token index
+    // Layout: each 16-byte block has token0[0-3], token1[0-3], token2[0-3], token3[0-3]
     for j in 0..(QK_K * 4) {
-        let src_id = j % 4;
-        let src_offset = j / 4;
+        let src_offset = (j / 16) * 4 + (j % 4);
+        let src_id = (j % 16) / 4;
         out.qs[j] = input[src_id].qs[src_offset];
     }
 
-    // Interleave bsums data
-    // Each 16 elements form a group, each BlockQ8_K has 16 groups
-    // out.bsums[index] where index = ((j >> 6) << 2) + (j & 3)
-    // j = group_num * 4 + row_num, index = group_num * 4 + row_num (same calculation)
-    for j in 0..64 {
-        let src_id = j % 4;
-        let src_group = j / 4;
-        out.bsums[j] = input[src_id].bsums[src_group];
+    // Interleave bsums data - llama.cpp NEON layout:
+    // bsums[0..15] = token 0's 16 bsums
+    // bsums[16..31] = token 1's 16 bsums
+    // bsums[32..47] = token 2's 16 bsums
+    // bsums[48..63] = token 3's 16 bsums
+    for tok in 0..4 {
+        for i in 0..16 {
+            out.bsums[tok * 16 + i] = input[tok].bsums[i];
+        }
     }
 
     out
@@ -206,9 +227,16 @@ pub fn repack_q8_k_to_x4(input: &[BlockQ8_K; 4]) -> BlockQ8_Kx4 {
 /// - Interleaved input data
 ///
 /// Note: n_tokens must be a multiple of 4
-pub fn repack_input_q8_k(input: &[BlockQ8_K], n_tokens: usize, in_features: usize) -> Vec<BlockQ8_Kx4> {
+pub fn repack_input_q8_k(
+    input: &[BlockQ8_K],
+    n_tokens: usize,
+    in_features: usize,
+) -> Vec<BlockQ8_Kx4> {
     let nb = in_features / QK_K;
-    assert!(n_tokens % 4 == 0, "n_tokens must be multiple of 4 for interleaved format");
+    assert!(
+        n_tokens % 4 == 0,
+        "n_tokens must be multiple of 4 for interleaved format"
+    );
     assert!(nb > 0, "in_features must be multiple of QK_K");
 
     let n_interleaved = n_tokens / 4;
@@ -221,7 +249,8 @@ pub fn repack_input_q8_k(input: &[BlockQ8_K], n_tokens: usize, in_features: usiz
         // Process each block in K direction
         for k_block in 0..nb {
             // Collect 4 BlockQ8_K
-            let mut input_blocks: [BlockQ8_K; 4] = unsafe { std::mem::zeroed() };
+            let mut input_blocks: [BlockQ8_K; 4] =
+                unsafe { std::mem::zeroed() };
             for i in 0..4 {
                 let row_idx = row_start + i;
                 let block_idx = row_idx * nb + k_block;
@@ -333,8 +362,9 @@ pub fn repack_q4_k_to_x8(input: &[BlockQ4_K; 8]) -> BlockQ4_Kx8 {
         let src_offset = (i / 8) * INTERLEAVE_BLOCK;
         let dst_offset = i * INTERLEAVE_BLOCK;
 
-        out.qs[dst_offset..dst_offset + INTERLEAVE_BLOCK]
-            .copy_from_slice(&input[src_id].qs[src_offset..src_offset + INTERLEAVE_BLOCK]);
+        out.qs[dst_offset..dst_offset + INTERLEAVE_BLOCK].copy_from_slice(
+            &input[src_id].qs[src_offset..src_offset + INTERLEAVE_BLOCK],
+        );
     }
 
     // 3. Repack scales - first group (sub-blocks 0-3)
@@ -347,16 +377,16 @@ pub fn repack_q4_k_to_x8(input: &[BlockQ4_K; 8]) -> BlockQ4_Kx8 {
             m[j] = input[j].scales[i + 4] & 63;
         }
 
-        out.scales[i * 12]      = (s[0] & 63) + ((s[4] & 48) << 2);
-        out.scales[i * 12 + 1]  = (s[1] & 63) + ((s[5] & 48) << 2);
-        out.scales[i * 12 + 2]  = (s[2] & 63) + ((s[6] & 48) << 2);
-        out.scales[i * 12 + 3]  = (s[3] & 63) + ((s[7] & 48) << 2);
-        out.scales[i * 12 + 4]  = (m[0] & 63) + ((m[4] & 48) << 2);
-        out.scales[i * 12 + 5]  = (m[1] & 63) + ((m[5] & 48) << 2);
-        out.scales[i * 12 + 6]  = (m[2] & 63) + ((m[6] & 48) << 2);
-        out.scales[i * 12 + 7]  = (m[3] & 63) + ((m[7] & 48) << 2);
-        out.scales[i * 12 + 8]  = (s[4] & 15) + ((m[4] & 15) << 4);
-        out.scales[i * 12 + 9]  = (s[5] & 15) + ((m[5] & 15) << 4);
+        out.scales[i * 12] = (s[0] & 63) + ((s[4] & 48) << 2);
+        out.scales[i * 12 + 1] = (s[1] & 63) + ((s[5] & 48) << 2);
+        out.scales[i * 12 + 2] = (s[2] & 63) + ((s[6] & 48) << 2);
+        out.scales[i * 12 + 3] = (s[3] & 63) + ((s[7] & 48) << 2);
+        out.scales[i * 12 + 4] = (m[0] & 63) + ((m[4] & 48) << 2);
+        out.scales[i * 12 + 5] = (m[1] & 63) + ((m[5] & 48) << 2);
+        out.scales[i * 12 + 6] = (m[2] & 63) + ((m[6] & 48) << 2);
+        out.scales[i * 12 + 7] = (m[3] & 63) + ((m[7] & 48) << 2);
+        out.scales[i * 12 + 8] = (s[4] & 15) + ((m[4] & 15) << 4);
+        out.scales[i * 12 + 9] = (s[5] & 15) + ((m[5] & 15) << 4);
         out.scales[i * 12 + 10] = (s[6] & 15) + ((m[6] & 15) << 4);
         out.scales[i * 12 + 11] = (s[7] & 15) + ((m[7] & 15) << 4);
     }
@@ -367,8 +397,10 @@ pub fn repack_q4_k_to_x8(input: &[BlockQ4_K; 8]) -> BlockQ4_Kx8 {
         let mut m = [0u8; 8];
 
         for j in 0..8 {
-            s[j] = ((input[j].scales[i] & 192) >> 2) | (input[j].scales[i + 8] & 15);
-            m[j] = ((input[j].scales[i + 4] & 192) >> 2) | ((input[j].scales[i + 8] & 240) >> 4);
+            s[j] = ((input[j].scales[i] & 192) >> 2)
+                | (input[j].scales[i + 8] & 15);
+            m[j] = ((input[j].scales[i + 4] & 192) >> 2)
+                | ((input[j].scales[i + 8] & 240) >> 4);
         }
 
         out.scales[i * 12 + 48] = (s[0] & 63) + ((s[4] & 48) << 2);
@@ -389,7 +421,11 @@ pub fn repack_q4_k_to_x8(input: &[BlockQ4_K; 8]) -> BlockQ4_Kx8 {
 }
 
 /// Convert weight matrix to interleaved format (Q4_K)
-pub fn repack_weight_q4_k(weight: &[BlockQ4_K], out_features: usize, in_features: usize) -> Vec<BlockQ4_Kx8> {
+pub fn repack_weight_q4_k(
+    weight: &[BlockQ4_K],
+    out_features: usize,
+    in_features: usize,
+) -> Vec<BlockQ4_Kx8> {
     let nb = in_features / QK_K;
     assert!(out_features % 8 == 0, "out_features must be multiple of 8");
     assert!(nb > 0, "in_features must be multiple of QK_K");
@@ -401,7 +437,8 @@ pub fn repack_weight_q4_k(weight: &[BlockQ4_K], out_features: usize, in_features
         let row_start = row_group * 8;
 
         for k_block in 0..nb {
-            let mut input_blocks: [BlockQ4_K; 8] = unsafe { std::mem::zeroed() };
+            let mut input_blocks: [BlockQ4_K; 8] =
+                unsafe { std::mem::zeroed() };
             for i in 0..8 {
                 let row_idx = row_start + i;
                 input_blocks[i] = weight[row_idx * nb + k_block];
@@ -443,8 +480,9 @@ pub fn repack_q6_k_to_x8(input: &[BlockQ6_K; 8]) -> BlockQ6_Kx8 {
         let src_offset = (i / 8) * INTERLEAVE_BLOCK;
         let dst_offset = i * INTERLEAVE_BLOCK;
 
-        out.ql[dst_offset..dst_offset + INTERLEAVE_BLOCK]
-            .copy_from_slice(&input[src_id].ql[src_offset..src_offset + INTERLEAVE_BLOCK]);
+        out.ql[dst_offset..dst_offset + INTERLEAVE_BLOCK].copy_from_slice(
+            &input[src_id].ql[src_offset..src_offset + INTERLEAVE_BLOCK],
+        );
     }
 
     // 3. Interleave qh data (qh is half the size of ql)
@@ -454,8 +492,9 @@ pub fn repack_q6_k_to_x8(input: &[BlockQ6_K; 8]) -> BlockQ6_Kx8 {
         let src_offset = (i / 8) * INTERLEAVE_BLOCK;
         let dst_offset = i * INTERLEAVE_BLOCK;
 
-        out.qh[dst_offset..dst_offset + INTERLEAVE_BLOCK]
-            .copy_from_slice(&input[src_id].qh[src_offset..src_offset + INTERLEAVE_BLOCK]);
+        out.qh[dst_offset..dst_offset + INTERLEAVE_BLOCK].copy_from_slice(
+            &input[src_id].qh[src_offset..src_offset + INTERLEAVE_BLOCK],
+        );
     }
 
     // 4. Interleave scales (16 scales per block, 8 blocks total)
@@ -470,7 +509,11 @@ pub fn repack_q6_k_to_x8(input: &[BlockQ6_K; 8]) -> BlockQ6_Kx8 {
 }
 
 /// Convert weight matrix to interleaved format (Q6_K)
-pub fn repack_weight_q6_k(weight: &[BlockQ6_K], out_features: usize, in_features: usize) -> Vec<BlockQ6_Kx8> {
+pub fn repack_weight_q6_k(
+    weight: &[BlockQ6_K],
+    out_features: usize,
+    in_features: usize,
+) -> Vec<BlockQ6_Kx8> {
     let nb = in_features / QK_K;
     assert!(out_features % 8 == 0, "out_features must be multiple of 8");
     assert!(nb > 0, "in_features must be multiple of QK_K");
@@ -482,7 +525,8 @@ pub fn repack_weight_q6_k(weight: &[BlockQ6_K], out_features: usize, in_features
         let row_start = row_group * 8;
 
         for k_block in 0..nb {
-            let mut input_blocks: [BlockQ6_K; 8] = unsafe { std::mem::zeroed() };
+            let mut input_blocks: [BlockQ6_K; 8] =
+                unsafe { std::mem::zeroed() };
             for i in 0..8 {
                 let row_idx = row_start + i;
                 input_blocks[i] = weight[row_idx * nb + k_block];

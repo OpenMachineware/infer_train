@@ -17,6 +17,8 @@ pub struct QuantizedInput {
 pub struct QuantizedInputBatch {
     pub q8_0: Vec<BlockQ8_0>,
     pub q8_k: Vec<BlockQ8_K>,
+    /// Interleaved Q8_K format for efficient GEMM (4 tokens interleaved)
+    pub q8_k_interleaved: Vec<BlockQ8_Kx4>,
     pub active: QuantFormat,
     pub n_tokens: usize,
 }
@@ -26,6 +28,7 @@ pub enum QuantFormat {
     None,
     Q8_0,
     Q8_K,
+    Q8_Kx4, // Interleaved format for batch GEMM
 }
 
 impl QuantizedInput {
@@ -41,7 +44,7 @@ impl QuantizedInput {
                     self.q8_0.resize(nb, BlockQ8_0 { d: 0, qs: [0; QK8_0] });
                 }
             }
-            QuantFormat::Q8_K => {
+            QuantFormat::Q8_K | QuantFormat::Q8_Kx4 => {
                 let nb = (in_features + QK_K - 1) / QK_K;
                 if self.q8_k.len() != nb {
                     self.q8_k.resize(nb, unsafe { std::mem::zeroed() });
@@ -58,6 +61,7 @@ impl QuantizedInputBatch {
         Self {
             q8_0: Vec::new(),
             q8_k: Vec::new(),
+            q8_k_interleaved: Vec::new(),
             active: QuantFormat::None,
             n_tokens: 0,
         }
@@ -84,9 +88,78 @@ impl QuantizedInputBatch {
                     self.q8_k.resize(nb, unsafe { std::mem::zeroed() });
                 }
             }
+            QuantFormat::Q8_Kx4 => {
+                // Interleaved format: n_tokens/4 groups of blocks
+                assert!(
+                    n_tokens % 4 == 0,
+                    "n_tokens must be multiple of 4 for Q8_Kx4"
+                );
+                let nb = (n_tokens / 4) * ((in_features + QK_K - 1) / QK_K);
+                if self.q8_k_interleaved.len() != nb {
+                    self.q8_k_interleaved
+                        .resize(nb, unsafe { std::mem::zeroed() });
+                }
+            }
             QuantFormat::None => {}
         }
         self.active = format;
+    }
+
+    /// Interleave Q8_K data to Q8_Kx4 format for efficient batch GEMM
+    /// Must be called after quantize_input_batch with Q8_K format
+    pub fn interleave_q8_k(&mut self, in_features: usize) {
+        assert!(self.active == QuantFormat::Q8_K, "Must have Q8_K data first");
+        assert!(self.n_tokens % 4 == 0, "n_tokens must be multiple of 4");
+
+        let nb_per_token = (in_features + QK_K - 1) / QK_K;
+        let n_interleaved = self.n_tokens / 4;
+
+        self.q8_k_interleaved.resize(n_interleaved * nb_per_token, unsafe {
+            std::mem::zeroed()
+        });
+
+        // Interleave groups of 4 tokens
+        for group in 0..n_interleaved {
+            let token_start = group * 4;
+            for k_block in 0..nb_per_token {
+                let out_idx = group * nb_per_token + k_block;
+                let out_block = &mut self.q8_k_interleaved[out_idx];
+
+                // Copy scales
+                for i in 0..4 {
+                    let in_idx = (token_start + i) * nb_per_token + k_block;
+                    out_block.d[i] = self.q8_k[in_idx].d;
+                }
+
+                // Interleave qs data - follows llama.cpp's ggml_quantize_mat_q8_K_4x4_generic:
+                // For blck_size_interleave = 4:
+                // src_offset = (j / 16) * 4 + (j % 4)  - element index
+                // src_id = (j % 16) / 4                  - token index
+                // Layout: each 16-byte block has token0[0-3], token1[0-3], token2[0-3], token3[0-3]
+                for j in 0..1024 {
+                    let src_offset = (j / 16) * 4 + (j % 4);
+                    let src_id = (j % 16) / 4;
+                    let in_idx =
+                        (token_start + src_id) * nb_per_token + k_block;
+                    out_block.qs[j] = self.q8_k[in_idx].qs[src_offset];
+                }
+
+                // Interleave bsums - llama.cpp NEON layout:
+                // bsums[0..15] = token 0's 16 bsums
+                // bsums[16..31] = token 1's 16 bsums
+                // bsums[32..47] = token 2's 16 bsums
+                // bsums[48..63] = token 3's 16 bsums
+                for tok in 0..4 {
+                    let in_idx = (token_start + tok) * nb_per_token + k_block;
+                    for g in 0..16 {
+                        out_block.bsums[tok * 16 + g] =
+                            self.q8_k[in_idx].bsums[g];
+                    }
+                }
+            }
+        }
+
+        self.active = QuantFormat::Q8_Kx4;
     }
 }
 

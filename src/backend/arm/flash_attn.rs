@@ -838,7 +838,141 @@ pub fn flash_attn_q8_0_optimized(
 
 /// Tile sizes for flash attention
 const Q_TILE_SZ: usize = 32; // Number of Q vectors per tile
-const KV_TILE_SZ: usize = 128; // Number of KV rows per tile
+const KV_TILE_SZ: usize = 64; // Number of KV rows per tile (llama.cpp uses 64)
+
+/// SIMD-optimized small GEMM for attention
+/// Computes C[M x N] += A[M x K] * B[K x N]
+/// Based on llama.cpp's simd_gemm with 4x4 microkernel
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn simd_gemm(
+    c: &mut [f32], // [M, N]
+    a: &[f32],     // [M, K]
+    b: &[f32],     // [K, N]
+    m: usize,
+    k: usize,
+    n: usize,
+) {
+    use std::arch::aarch64::*;
+
+    const EPR: usize = 4; // NEON processes 4 floats at a time
+    const RM: usize = 4; // Process 4 rows at a time (like llama.cpp)
+    const RN: usize = 4; // Process 4 vector-widths at a time (16 floats)
+
+    // Main loop: 4x16 microkernel
+    let mut ii = 0;
+    while ii + RM <= m {
+        let mut jj = 0;
+        // Process 16 columns at a time
+        while jj + RN * EPR <= n {
+            // 4x16 microkernel: 4 rows × 4 vector registers
+            let mut acc: [[float32x4_t; RN]; RM] = [[vdupq_n_f32(0.0); RN]; RM];
+
+            // Load accumulators from C
+            for i in 0..RM {
+                for r in 0..RN {
+                    acc[i][r] =
+                        vld1q_f32(c.as_ptr().add((ii + i) * n + jj + r * EPR));
+                }
+            }
+
+            // K-loop: multiply-accumulate
+            for kk in 0..k {
+                // Load B row: RN vectors
+                let b_vals: [float32x4_t; RN] = [
+                    vld1q_f32(b.as_ptr().add(kk * n + jj)),
+                    vld1q_f32(b.as_ptr().add(kk * n + jj + EPR)),
+                    vld1q_f32(b.as_ptr().add(kk * n + jj + 2 * EPR)),
+                    vld1q_f32(b.as_ptr().add(kk * n + jj + 3 * EPR)),
+                ];
+
+                // For each row, broadcast A value and do FMA with all B vectors
+                for i in 0..RM {
+                    let a_val = vdupq_n_f32(a[(ii + i) * k + kk]);
+                    for r in 0..RN {
+                        acc[i][r] = vfmaq_f32(acc[i][r], b_vals[r], a_val);
+                    }
+                }
+            }
+
+            // Store accumulators to C
+            for i in 0..RM {
+                for r in 0..RN {
+                    vst1q_f32(
+                        c.as_mut_ptr().add((ii + i) * n + jj + r * EPR),
+                        acc[i][r],
+                    );
+                }
+            }
+            jj += RN * EPR;
+        }
+
+        // Tail columns: process 4 at a time
+        while jj + EPR <= n {
+            let mut acc: [float32x4_t; RM] = [vdupq_n_f32(0.0); RM];
+
+            for i in 0..RM {
+                acc[i] = vld1q_f32(c.as_ptr().add((ii + i) * n + jj));
+            }
+
+            for kk in 0..k {
+                let b_val = vld1q_f32(b.as_ptr().add(kk * n + jj));
+                for i in 0..RM {
+                    acc[i] = vfmaq_f32(
+                        acc[i],
+                        b_val,
+                        vdupq_n_f32(a[(ii + i) * k + kk]),
+                    );
+                }
+            }
+
+            for i in 0..RM {
+                vst1q_f32(c.as_mut_ptr().add((ii + i) * n + jj), acc[i]);
+            }
+            jj += EPR;
+        }
+
+        // Final tail columns: scalar
+        while jj < n {
+            for i in 0..RM {
+                let mut sum = c[(ii + i) * n + jj];
+                for kk in 0..k {
+                    sum += a[(ii + i) * k + kk] * b[kk * n + jj];
+                }
+                c[(ii + i) * n + jj] = sum;
+            }
+            jj += 1;
+        }
+
+        ii += RM;
+    }
+
+    // Tail rows: process 1 row at a time
+    while ii < m {
+        let mut jj = 0;
+        while jj + EPR <= n {
+            let mut acc = vld1q_f32(c.as_ptr().add(ii * n + jj));
+            for kk in 0..k {
+                acc = vfmaq_f32(
+                    acc,
+                    vld1q_f32(b.as_ptr().add(kk * n + jj)),
+                    vdupq_n_f32(a[ii * k + kk]),
+                );
+            }
+            vst1q_f32(c.as_mut_ptr().add(ii * n + jj), acc);
+            jj += EPR;
+        }
+        while jj < n {
+            let mut sum = c[ii * n + jj];
+            for kk in 0..k {
+                sum += a[ii * k + kk] * b[kk * n + jj];
+            }
+            c[ii * n + jj] = sum;
+            jj += 1;
+        }
+        ii += 1;
+    }
+}
 
 /// Tiled Flash Attention for multiple Q vectors (batch prefill)
 /// Processes Q_TILE_SZ Q vectors at once for better cache utilization
@@ -1322,7 +1456,7 @@ pub fn flash_attn_causal_tiled(
                     let q_ptr = q_batch.as_ptr().add(q_idx * head_dim);
 
                     // Compute Q·K scores for valid KV positions
-                    for ikv in (valid_kv_start..valid_kv_end) {
+                    for ikv in valid_kv_start..valid_kv_end {
                         let local_ikv = ikv - ikv_start;
                         let k_ptr = k_cache.as_ptr().add(ikv * head_dim);
 
@@ -1588,6 +1722,395 @@ pub fn flash_attn_multihead_causal_tiled(
             output[dst_offset..dst_offset + work.head_dim].copy_from_slice(
                 &out_head[src_offset..src_offset + work.head_dim],
             );
+        }
+    }
+
+    unsafe {
+        parallel_stealing_raw(
+            n_heads,
+            8,
+            work_fn,
+            &work as *const _ as *const u8,
+        );
+    }
+}
+
+/// Thread-local scratch buffers for attention (avoid repeated allocation)
+#[cfg(target_arch = "aarch64")]
+mod attn_scratch {
+    use std::cell::UnsafeCell;
+
+    // Maximum supported dimensions
+    pub const MAX_HEAD_DIM: usize = 256;
+    pub const MAX_Q_TILE: usize = 32;
+    pub const MAX_KV_TILE: usize = 64;
+
+    thread_local! {
+        // Per-thread scratch buffers (use UnsafeCell for direct mutable access in unsafe context)
+        pub static Q_TILE: UnsafeCell<[f32; MAX_Q_TILE * MAX_HEAD_DIM]> = UnsafeCell::new([0.0f32; MAX_Q_TILE * MAX_HEAD_DIM]);
+        pub static KQ: UnsafeCell<[f32; MAX_Q_TILE * MAX_KV_TILE]> = UnsafeCell::new([0.0f32; MAX_Q_TILE * MAX_KV_TILE]);
+        pub static VKQ: UnsafeCell<[f32; MAX_Q_TILE * MAX_HEAD_DIM]> = UnsafeCell::new([0.0f32; MAX_Q_TILE * MAX_HEAD_DIM]);
+        pub static K_TILE_T: UnsafeCell<[f32; MAX_HEAD_DIM * MAX_KV_TILE]> = UnsafeCell::new([0.0f32; MAX_HEAD_DIM * MAX_KV_TILE]);
+        pub static V_TILE: UnsafeCell<[f32; MAX_KV_TILE * MAX_HEAD_DIM]> = UnsafeCell::new([0.0f32; MAX_KV_TILE * MAX_HEAD_DIM]);
+    }
+
+    /// Get mutable pointer to a thread-local buffer
+    #[inline(always)]
+    pub unsafe fn get_q_tile() -> *mut [f32; MAX_Q_TILE * MAX_HEAD_DIM] {
+        Q_TILE.with(|p| p.get())
+    }
+
+    #[inline(always)]
+    pub unsafe fn get_kq() -> *mut [f32; MAX_Q_TILE * MAX_KV_TILE] {
+        KQ.with(|p| p.get())
+    }
+
+    #[inline(always)]
+    pub unsafe fn get_vkq() -> *mut [f32; MAX_Q_TILE * MAX_HEAD_DIM] {
+        VKQ.with(|p| p.get())
+    }
+
+    #[inline(always)]
+    pub unsafe fn get_k_tile_t() -> *mut [f32; MAX_HEAD_DIM * MAX_KV_TILE] {
+        K_TILE_T.with(|p| p.get())
+    }
+
+    #[inline(always)]
+    pub unsafe fn get_v_tile() -> *mut [f32; MAX_KV_TILE * MAX_HEAD_DIM] {
+        V_TILE.with(|p| p.get())
+    }
+}
+
+/// Flash Attention using tiled GEMM approach (based on llama.cpp)
+/// Phase 1: Q×K^T → KQ matrix (vectorized GEMM)
+/// Phase 2: Softmax on KQ rows
+/// Phase 3: Score×V → Output (vectorized GEMM)
+#[cfg(target_arch = "aarch64")]
+pub fn flash_attn_multihead_q_tiled(
+    q_batch: &[f32],    // [n_q, n_heads, head_dim]
+    k_cache: &[f32],    // [n_kv_heads, max_seq, head_dim]
+    v_cache: &[f32],    // [n_kv_heads, max_seq, head_dim]
+    output: &mut [f32], // [n_q, n_heads, head_dim]
+    n_q: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    kv_offset: usize,
+    scale: f32,
+) {
+    use crate::backend::thread_pool::parallel_stealing_raw;
+    use std::arch::aarch64::*;
+
+    let kv_len = kv_offset + n_q;
+
+    #[repr(C)]
+    struct WorkData {
+        q_batch: usize,
+        k_cache: usize,
+        v_cache: usize,
+        output: usize,
+        n_q: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        kv_offset: usize,
+        scale: f32,
+        kv_len: usize,
+    }
+
+    let work = WorkData {
+        q_batch: q_batch.as_ptr() as usize,
+        k_cache: k_cache.as_ptr() as usize,
+        v_cache: v_cache.as_ptr() as usize,
+        output: output.as_mut_ptr() as usize,
+        n_q,
+        n_heads,
+        n_kv_heads,
+        head_dim,
+        kv_offset,
+        scale,
+        kv_len,
+    };
+
+    unsafe fn work_fn(h: usize, _tid: usize, data: *const u8) {
+        let work = &*(data as *const WorkData);
+
+        let q_batch = std::slice::from_raw_parts(
+            work.q_batch as *const f32,
+            work.n_q * work.n_heads * work.head_dim,
+        );
+        let k_cache = std::slice::from_raw_parts(
+            work.k_cache as *const f32,
+            work.n_kv_heads * work.kv_len * work.head_dim,
+        );
+        let v_cache = std::slice::from_raw_parts(
+            work.v_cache as *const f32,
+            work.n_kv_heads * work.kv_len * work.head_dim,
+        );
+        let output = std::slice::from_raw_parts_mut(
+            work.output as *mut f32,
+            work.n_q * work.n_heads * work.head_dim,
+        );
+
+        let kv_head_idx = h * work.n_kv_heads / work.n_heads;
+
+        // Get K/V cache for this head
+        let k_head = &k_cache[kv_head_idx * work.kv_len * work.head_dim
+            ..(kv_head_idx + 1) * work.kv_len * work.head_dim];
+        let v_head = &v_cache[kv_head_idx * work.kv_len * work.head_dim
+            ..(kv_head_idx + 1) * work.kv_len * work.head_dim];
+
+        // Get thread-local scratch buffers (NO allocation!)
+        let q_tile_ptr = attn_scratch::get_q_tile();
+        let kq_ptr = attn_scratch::get_kq();
+        let vkq_ptr = attn_scratch::get_vkq();
+        let k_tile_t_ptr = attn_scratch::get_k_tile_t();
+        let v_tile_ptr = attn_scratch::get_v_tile();
+
+        let q_tile = std::slice::from_raw_parts_mut(
+            q_tile_ptr as *mut f32,
+            Q_TILE_SZ * work.head_dim,
+        );
+        let kq = std::slice::from_raw_parts_mut(
+            kq_ptr as *mut f32,
+            Q_TILE_SZ * KV_TILE_SZ,
+        );
+        let vkq = std::slice::from_raw_parts_mut(
+            vkq_ptr as *mut f32,
+            Q_TILE_SZ * work.head_dim,
+        );
+        let k_tile_t = std::slice::from_raw_parts_mut(
+            k_tile_t_ptr as *mut f32,
+            work.head_dim * KV_TILE_SZ,
+        );
+        let v_tile = std::slice::from_raw_parts_mut(
+            v_tile_ptr as *mut f32,
+            KV_TILE_SZ * work.head_dim,
+        );
+
+        let q_tile_len = Q_TILE_SZ * work.head_dim;
+        let kq_len = Q_TILE_SZ * KV_TILE_SZ;
+        let vkq_len = Q_TILE_SZ * work.head_dim;
+        let k_tile_t_len = work.head_dim * KV_TILE_SZ;
+        let _v_tile_len = KV_TILE_SZ * work.head_dim; // for potential future use
+
+        // Process Q in tiles
+        let mut iq = 0;
+        while iq < work.n_q {
+            let tile_rows = (Q_TILE_SZ).min(work.n_q - iq);
+
+            // Pack Q tile (de-interleave from [n_q, n_heads, head_dim] format)
+            for tq in 0..tile_rows {
+                let q_idx = iq + tq;
+                for d in 0..work.head_dim {
+                    q_tile[tq * work.head_dim + d] =
+                        q_batch[q_idx * work.n_heads * work.head_dim
+                            + h * work.head_dim
+                            + d];
+                }
+            }
+            // Zero-pad remaining rows
+            for tq in tile_rows..Q_TILE_SZ {
+                for d in 0..work.head_dim {
+                    q_tile[tq * work.head_dim + d] = 0.0;
+                }
+            }
+
+            // Online softmax accumulators
+            let mut m: [f32; Q_TILE_SZ] = [f32::NEG_INFINITY; Q_TILE_SZ];
+            let mut s: [f32; Q_TILE_SZ] = [0.0; Q_TILE_SZ];
+
+            // Initialize VKQ
+            for i in 0..vkq_len {
+                vkq[i] = 0.0;
+            }
+
+            // Process KV in tiles
+            let n_kv = work.kv_offset + iq + tile_rows; // Causal limit
+            let mut ikv = work.kv_offset;
+            while ikv < n_kv {
+                let kv_tile = (KV_TILE_SZ).min(n_kv - ikv);
+
+                // Pack K tile (transposed for GEMM: [head_dim, kv_tile])
+                for tk in 0..kv_tile {
+                    let kv_idx = ikv + tk;
+                    for d in 0..work.head_dim {
+                        k_tile_t[d * KV_TILE_SZ + tk] =
+                            k_head[kv_idx * work.head_dim + d];
+                    }
+                }
+
+                // Zero-pad remaining K columns
+                for tk in kv_tile..KV_TILE_SZ {
+                    for d in 0..work.head_dim {
+                        k_tile_t[d * KV_TILE_SZ + tk] = 0.0;
+                    }
+                }
+
+                // Compute KQ = Q_tile × K_tile^T
+                for i in 0..kq_len {
+                    kq[i] = 0.0;
+                }
+                simd_gemm(
+                    &mut kq[..kq_len],
+                    &q_tile[..q_tile_len],
+                    &k_tile_t[..k_tile_t_len],
+                    Q_TILE_SZ,
+                    work.head_dim,
+                    KV_TILE_SZ,
+                );
+
+                // Apply scale
+                let scale_vec = vdupq_n_f32(work.scale);
+                for tq in 0..Q_TILE_SZ {
+                    let mut tk = 0;
+                    while tk + 4 <= KV_TILE_SZ {
+                        let val =
+                            vld1q_f32(kq.as_ptr().add(tq * KV_TILE_SZ + tk));
+                        vst1q_f32(
+                            kq.as_mut_ptr().add(tq * KV_TILE_SZ + tk),
+                            vmulq_f32(val, scale_vec),
+                        );
+                        tk += 4;
+                    }
+                }
+
+                // Pack V tile: [kv_tile, head_dim]
+                for tk in 0..kv_tile {
+                    let kv_idx = ikv + tk;
+                    for d in 0..work.head_dim {
+                        v_tile[tk * work.head_dim + d] =
+                            v_head[kv_idx * work.head_dim + d];
+                    }
+                }
+
+                // Pack V tile for GEMM: [kv_tile, head_dim]
+                for tk in 0..kv_tile {
+                    let kv_idx = ikv + tk;
+                    for d in 0..work.head_dim {
+                        v_tile[tk * work.head_dim + d] =
+                            v_head[kv_idx * work.head_dim + d];
+                    }
+                }
+
+                // Apply causal mask to KQ: set invalid entries to -inf
+                // This allows us to use simd_gemm for V accumulation
+                for tq in 0..tile_rows {
+                    let q_idx = iq + tq;
+                    let kv_end_for_q = work.kv_offset + q_idx + 1;
+
+                    // Mask out KV positions after q_idx
+                    for tk in 0..kv_tile {
+                        let kv_pos = ikv + tk;
+                        if kv_pos >= kv_end_for_q {
+                            kq[tq * KV_TILE_SZ + tk] = f32::NEG_INFINITY;
+                        }
+                    }
+                }
+                // Zero-pad remaining Q rows
+                for tq_pad in tile_rows..Q_TILE_SZ {
+                    for tk in 0..KV_TILE_SZ {
+                        kq[tq_pad * KV_TILE_SZ + tk] = f32::NEG_INFINITY;
+                    }
+                }
+
+                // Process each Q row in the tile for softmax
+                for tq in 0..tile_rows {
+                    // Find max in KQ row
+                    let mut row_max = f32::NEG_INFINITY;
+                    for tk in 0..kv_tile {
+                        if kq[tq * KV_TILE_SZ + tk] > row_max {
+                            row_max = kq[tq * KV_TILE_SZ + tk];
+                        }
+                    }
+
+                    // Skip if all masked
+                    if row_max == f32::NEG_INFINITY {
+                        continue;
+                    }
+
+                    // Online softmax update
+                    let m_old = m[tq];
+                    if row_max > m[tq] {
+                        m[tq] = row_max;
+                    }
+
+                    let m_scale = fast_expf(m_old - m[tq]);
+
+                    // Compute softmax for this row
+                    let mut row_sum = 0.0f32;
+                    for tk in 0..kv_tile {
+                        if kq[tq * KV_TILE_SZ + tk] != f32::NEG_INFINITY {
+                            kq[tq * KV_TILE_SZ + tk] =
+                                fast_expf(kq[tq * KV_TILE_SZ + tk] - m[tq]);
+                            row_sum += kq[tq * KV_TILE_SZ + tk];
+                        } else {
+                            kq[tq * KV_TILE_SZ + tk] = 0.0; // Set masked to 0 for GEMM
+                        }
+                    }
+
+                    // Scale VKQ by m_scale
+                    let m_scale_vec = vdupq_n_f32(m_scale);
+                    let mut d = 0;
+                    while d + 4 <= work.head_dim {
+                        let val =
+                            vld1q_f32(vkq.as_ptr().add(tq * work.head_dim + d));
+                        vst1q_f32(
+                            vkq.as_mut_ptr().add(tq * work.head_dim + d),
+                            vmulq_f32(val, m_scale_vec),
+                        );
+                        d += 4;
+                    }
+
+                    s[tq] = s[tq] * m_scale + row_sum;
+                }
+
+                // Set masked KQ entries to 0 for remaining Q rows
+                for tq_pad in tile_rows..Q_TILE_SZ {
+                    for tk in 0..KV_TILE_SZ {
+                        kq[tq_pad * KV_TILE_SZ + tk] = 0.0;
+                    }
+                }
+
+                // Accumulate: VKQ += softmax(KQ) * V using simd_gemm
+                // This is much faster than the scalar loop above
+                simd_gemm(
+                    vkq,
+                    kq,
+                    v_tile,
+                    Q_TILE_SZ,
+                    KV_TILE_SZ,
+                    work.head_dim,
+                );
+
+                ikv += kv_tile;
+            }
+
+            // Normalize and write output
+            for tq in 0..tile_rows {
+                let q_idx = iq + tq;
+                let inv_s = 1.0 / s[tq];
+                let inv_s_vec = vdupq_n_f32(inv_s);
+
+                let dst_offset =
+                    q_idx * work.n_heads * work.head_dim + h * work.head_dim;
+                let mut d = 0;
+                while d + 4 <= work.head_dim {
+                    let val =
+                        vld1q_f32(vkq.as_ptr().add(tq * work.head_dim + d));
+                    vst1q_f32(
+                        output.as_mut_ptr().add(dst_offset + d),
+                        vmulq_f32(val, inv_s_vec),
+                    );
+                    d += 4;
+                }
+                for d in d..work.head_dim {
+                    output[dst_offset + d] =
+                        vkq[tq * work.head_dim + d] * inv_s;
+                }
+            }
+
+            iq += tile_rows;
         }
     }
 
@@ -2069,6 +2592,228 @@ pub fn flash_attn_q8_0_multihead(
             head_dim,
             &mut output[h * head_dim..(h + 1) * head_dim],
             scale,
+        );
+    }
+}
+
+// ============================================================================
+// Multi-threaded decode Flash Attention (following llama.cpp's split KV path)
+// ============================================================================
+
+/// Multi-threaded Flash Attention for decode
+/// Parallelizes across heads when KV length < 512, or uses split KV otherwise.
+/// Follows llama.cpp's strategy from ggml_flash_attn_ext_f16
+#[cfg(target_arch = "aarch64")]
+pub fn flash_attn_decode_parallel(
+    q: &[f32],          // [n_heads, head_dim]
+    k_cache: &[f32],    // [n_kv_heads, kv_capacity, head_dim]
+    v_cache: &[f32],    // [n_kv_heads, kv_capacity, head_dim]
+    output: &mut [f32], // [n_heads, head_dim]
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    kv_len: usize, // Current KV length
+    kv_capacity: usize,
+    scale: f32,
+    n_threads: usize,
+) {
+    use crate::backend::thread_pool::parallel_stealing_raw;
+    use std::arch::aarch64::*;
+
+    // For decode, parallelize across heads
+    // Each head processes its own KV slice independently
+
+    #[repr(C)]
+    struct WorkData {
+        q: usize,
+        k_cache: usize,
+        v_cache: usize,
+        output: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        kv_len: usize,
+        kv_capacity: usize,
+        scale: f32,
+    }
+
+    let work = WorkData {
+        q: q.as_ptr() as usize,
+        k_cache: k_cache.as_ptr() as usize,
+        v_cache: v_cache.as_ptr() as usize,
+        output: output.as_mut_ptr() as usize,
+        n_heads,
+        n_kv_heads,
+        head_dim,
+        kv_len,
+        kv_capacity,
+        scale,
+    };
+
+    unsafe fn work_fn(h: usize, _tid: usize, data: *const u8) {
+        let work = &*(data as *const WorkData);
+
+        let q = std::slice::from_raw_parts(
+            work.q as *const f32,
+            work.n_heads * work.head_dim,
+        );
+        let k_cache = std::slice::from_raw_parts(
+            work.k_cache as *const f32,
+            work.n_kv_heads * work.kv_capacity * work.head_dim,
+        );
+        let v_cache = std::slice::from_raw_parts(
+            work.v_cache as *const f32,
+            work.n_kv_heads * work.kv_capacity * work.head_dim,
+        );
+        let output = std::slice::from_raw_parts_mut(
+            work.output as *mut f32,
+            work.n_heads * work.head_dim,
+        );
+
+        let kv_head_idx = h * work.n_kv_heads / work.n_heads;
+        let k_head = &k_cache[kv_head_idx * work.kv_capacity * work.head_dim
+            ..(kv_head_idx + 1) * work.kv_capacity * work.head_dim];
+        let v_head = &v_cache[kv_head_idx * work.kv_capacity * work.head_dim
+            ..(kv_head_idx + 1) * work.kv_capacity * work.head_dim];
+
+        let q_head = &q[h * work.head_dim..(h + 1) * work.head_dim];
+        let out_head = &mut output[h * work.head_dim..(h + 1) * work.head_dim];
+
+        // Online softmax
+        let np = work.head_dim & !15;
+        let mut m = f32::NEG_INFINITY;
+        let mut s = 0.0f32;
+
+        // Initialize output
+        for d in 0..work.head_dim {
+            out_head[d] = 0.0;
+        }
+
+        for i_kv in 0..work.kv_len {
+            let k_row = k_head.as_ptr().add(i_kv * work.head_dim);
+            let v_row = v_head.as_ptr().add(i_kv * work.head_dim);
+
+            // Prefetch
+            if i_kv + 8 < work.kv_len {
+                use std::arch::asm;
+                asm!(
+                    "prfm pldl1keep, [{0}]",
+                    "prfm pldl1keep, [{1}]",
+                    in(reg) k_head.as_ptr().add((i_kv + 8) * work.head_dim),
+                    in(reg) v_head.as_ptr().add((i_kv + 8) * work.head_dim),
+                    options(nomem, preserves_flags)
+                );
+            }
+
+            // Q·K dot product
+            let mut sum0 = vdupq_n_f32(0.0);
+            let mut sum1 = vdupq_n_f32(0.0);
+            let mut sum2 = vdupq_n_f32(0.0);
+            let mut sum3 = vdupq_n_f32(0.0);
+
+            let mut d = 0;
+            while d < np {
+                let qv0 = vld1q_f32(q_head.as_ptr().add(d));
+                let kv0 = vld1q_f32(k_row.add(d));
+                let qv1 = vld1q_f32(q_head.as_ptr().add(d + 4));
+                let kv1 = vld1q_f32(k_row.add(d + 4));
+                let qv2 = vld1q_f32(q_head.as_ptr().add(d + 8));
+                let kv2 = vld1q_f32(k_row.add(d + 8));
+                let qv3 = vld1q_f32(q_head.as_ptr().add(d + 12));
+                let kv3 = vld1q_f32(k_row.add(d + 12));
+
+                sum0 = vmlaq_f32(sum0, qv0, kv0);
+                sum1 = vmlaq_f32(sum1, qv1, kv1);
+                sum2 = vmlaq_f32(sum2, qv2, kv2);
+                sum3 = vmlaq_f32(sum3, qv3, kv3);
+                d += 16;
+            }
+
+            sum0 = vaddq_f32(sum0, sum1);
+            sum2 = vaddq_f32(sum2, sum3);
+            sum0 = vaddq_f32(sum0, sum2);
+            let mut kq = vaddvq_f32(sum0);
+
+            // Remainder
+            for j in np..work.head_dim {
+                kq += q_head[j] * *k_row.add(j);
+            }
+
+            kq *= work.scale;
+
+            // Online softmax update
+            let m_old = m;
+            if kq > m {
+                m = kq;
+            }
+
+            let m_scale = if m_old == f32::NEG_INFINITY {
+                0.0
+            } else {
+                fast_expf(m_old - m)
+            };
+
+            let k_vs = if kq > m_old { 1.0 } else { fast_expf(kq - m) };
+
+            // Scale output
+            let m_scale_vec = vdupq_n_f32(m_scale);
+            d = 0;
+            while d + 4 <= work.head_dim {
+                let val = vld1q_f32(out_head.as_ptr().add(d));
+                vst1q_f32(
+                    out_head.as_mut_ptr().add(d),
+                    vmulq_f32(val, m_scale_vec),
+                );
+                d += 4;
+            }
+            for j in d..work.head_dim {
+                out_head[j] *= m_scale;
+            }
+
+            // Accumulate V * k_vs
+            let k_vs_vec = vdupq_n_f32(k_vs);
+            d = 0;
+            while d + 4 <= work.head_dim {
+                let v_val = vld1q_f32(v_row.add(d));
+                let out_val = vld1q_f32(out_head.as_ptr().add(d));
+                vst1q_f32(
+                    out_head.as_mut_ptr().add(d),
+                    vmlaq_f32(out_val, v_val, k_vs_vec),
+                );
+                d += 4;
+            }
+            for j in d..work.head_dim {
+                out_head[j] += v_row.add(j).read() * k_vs;
+            }
+
+            s = s * m_scale + k_vs;
+        }
+
+        // Normalize
+        if s > 0.0 {
+            let inv_s = 1.0 / s;
+            let inv_s_vec = vdupq_n_f32(inv_s);
+            let mut d = 0;
+            while d + 4 <= work.head_dim {
+                let val = vld1q_f32(out_head.as_ptr().add(d));
+                vst1q_f32(
+                    out_head.as_mut_ptr().add(d),
+                    vmulq_f32(val, inv_s_vec),
+                );
+                d += 4;
+            }
+            for j in d..work.head_dim {
+                out_head[j] *= inv_s;
+            }
+        }
+    }
+
+    unsafe {
+        parallel_stealing_raw(
+            n_heads,
+            n_threads.min(n_heads),
+            work_fn,
+            &work as *const _ as *const u8,
         );
     }
 }

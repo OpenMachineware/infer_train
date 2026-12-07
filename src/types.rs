@@ -167,6 +167,24 @@ pub struct BlockQ6_Kx8 {
     pub qh: [u8; 512],     // High bits for 8 blocks (512 bytes)
 }
 
+/// Repacked Q8_K: 4 blocks interleaved (for interleaved GEMV)
+/// Size: 16 + 1024 + 128 = 1168 bytes (4 * 292)
+///
+/// Layout (matching llama.cpp's block_q8_Kx4):
+/// - d[4]: 4 scales (16 bytes)
+/// - qs[1024]: 4 blocks * 256 elements, interleaved by element
+///   - qs[0] = row0[0], qs[1] = row1[0], qs[2] = row2[0], qs[3] = row3[0]
+///   - qs[4] = row0[1], qs[5] = row1[1], qs[6] = row2[1], qs[7] = row3[1]
+///   - etc.
+/// - bsums[64]: 4 blocks * 16 sums (128 bytes)
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct BlockQ8_Kx4 {
+    pub d: [f32; 4],      // 4 scales (16 bytes)
+    pub qs: [i8; 1024],   // 4 blocks * 256 elements (1024 bytes)
+    pub bsums: [i16; 64], // 4 blocks * 16 sums (128 bytes)
+}
+
 // Quantization type (ggml_type values)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(non_camel_case_types)]

@@ -1521,8 +1521,9 @@ pub unsafe fn vec_dot_q6_k_q8_k_2rows_1input(
             let qh1_bits = vld1q_u8_x2(x1_i.qh.as_ptr().add(j * 32));
             let ql1_bits = vld1q_u8_x4(x1_i.ql.as_ptr().add(j * 64));
 
-            // Load input q8
-            let q8bytes = vld1q_s8_x4(y_i.qs.as_ptr().add(j * 128));
+            // Load input q8 (128 bytes in two halves)
+            let q8bytes_0 = vld1q_s8_x4(y_i.qs.as_ptr().add(j * 128));
+            let q8bytes_1 = vld1q_s8_x4(y_i.qs.as_ptr().add(j * 128 + 64));
 
             // Extract high 2 bits for row 0
             let q6h0_0 = vshlq_n_u8(vandq_u8(m2b, qh0_bits.0), 4);
@@ -1625,39 +1626,39 @@ pub unsafe fn vec_dot_q6_k_q8_k_2rows_1input(
 
             // Dot products with scales for row 0
             let scale_idx = j * 8;
-            isum0 += vaddvq_s32(vdotq_s32(vzero, q6bytes0_0, q8bytes.0))
+            isum0 += vaddvq_s32(vdotq_s32(vzero, q6bytes0_0, q8bytes_0.0))
                 * *x0_i.scales.as_ptr().add(scale_idx) as i32;
-            isum0 += vaddvq_s32(vdotq_s32(vzero, q6bytes0_1, q8bytes.1))
+            isum0 += vaddvq_s32(vdotq_s32(vzero, q6bytes0_1, q8bytes_0.1))
                 * *x0_i.scales.as_ptr().add(scale_idx + 1) as i32;
-            isum0 += vaddvq_s32(vdotq_s32(vzero, q6bytes0_2, q8bytes.2))
+            isum0 += vaddvq_s32(vdotq_s32(vzero, q6bytes0_2, q8bytes_0.2))
                 * *x0_i.scales.as_ptr().add(scale_idx + 2) as i32;
-            isum0 += vaddvq_s32(vdotq_s32(vzero, q6bytes0_3, q8bytes.3))
+            isum0 += vaddvq_s32(vdotq_s32(vzero, q6bytes0_3, q8bytes_0.3))
                 * *x0_i.scales.as_ptr().add(scale_idx + 3) as i32;
-            isum0 += vaddvq_s32(vdotq_s32(vzero, q6bytes0_4, q8bytes.0))
+            isum0 += vaddvq_s32(vdotq_s32(vzero, q6bytes0_4, q8bytes_1.0))
                 * *x0_i.scales.as_ptr().add(scale_idx + 4) as i32;
-            isum0 += vaddvq_s32(vdotq_s32(vzero, q6bytes0_5, q8bytes.1))
+            isum0 += vaddvq_s32(vdotq_s32(vzero, q6bytes0_5, q8bytes_1.1))
                 * *x0_i.scales.as_ptr().add(scale_idx + 5) as i32;
-            isum0 += vaddvq_s32(vdotq_s32(vzero, q6bytes0_6, q8bytes.2))
+            isum0 += vaddvq_s32(vdotq_s32(vzero, q6bytes0_6, q8bytes_1.2))
                 * *x0_i.scales.as_ptr().add(scale_idx + 6) as i32;
-            isum0 += vaddvq_s32(vdotq_s32(vzero, q6bytes0_7, q8bytes.3))
+            isum0 += vaddvq_s32(vdotq_s32(vzero, q6bytes0_7, q8bytes_1.3))
                 * *x0_i.scales.as_ptr().add(scale_idx + 7) as i32;
 
             // Dot products with scales for row 1
-            isum1 += vaddvq_s32(vdotq_s32(vzero, q6bytes1_0, q8bytes.0))
+            isum1 += vaddvq_s32(vdotq_s32(vzero, q6bytes1_0, q8bytes_0.0))
                 * *x1_i.scales.as_ptr().add(scale_idx) as i32;
-            isum1 += vaddvq_s32(vdotq_s32(vzero, q6bytes1_1, q8bytes.1))
+            isum1 += vaddvq_s32(vdotq_s32(vzero, q6bytes1_1, q8bytes_0.1))
                 * *x1_i.scales.as_ptr().add(scale_idx + 1) as i32;
-            isum1 += vaddvq_s32(vdotq_s32(vzero, q6bytes1_2, q8bytes.2))
+            isum1 += vaddvq_s32(vdotq_s32(vzero, q6bytes1_2, q8bytes_0.2))
                 * *x1_i.scales.as_ptr().add(scale_idx + 2) as i32;
-            isum1 += vaddvq_s32(vdotq_s32(vzero, q6bytes1_3, q8bytes.3))
+            isum1 += vaddvq_s32(vdotq_s32(vzero, q6bytes1_3, q8bytes_0.3))
                 * *x1_i.scales.as_ptr().add(scale_idx + 3) as i32;
-            isum1 += vaddvq_s32(vdotq_s32(vzero, q6bytes1_4, q8bytes.0))
+            isum1 += vaddvq_s32(vdotq_s32(vzero, q6bytes1_4, q8bytes_1.0))
                 * *x1_i.scales.as_ptr().add(scale_idx + 4) as i32;
-            isum1 += vaddvq_s32(vdotq_s32(vzero, q6bytes1_5, q8bytes.1))
+            isum1 += vaddvq_s32(vdotq_s32(vzero, q6bytes1_5, q8bytes_1.1))
                 * *x1_i.scales.as_ptr().add(scale_idx + 5) as i32;
-            isum1 += vaddvq_s32(vdotq_s32(vzero, q6bytes1_6, q8bytes.2))
+            isum1 += vaddvq_s32(vdotq_s32(vzero, q6bytes1_6, q8bytes_1.2))
                 * *x1_i.scales.as_ptr().add(scale_idx + 6) as i32;
-            isum1 += vaddvq_s32(vdotq_s32(vzero, q6bytes1_7, q8bytes.3))
+            isum1 += vaddvq_s32(vdotq_s32(vzero, q6bytes1_7, q8bytes_1.3))
                 * *x1_i.scales.as_ptr().add(scale_idx + 7) as i32;
         }
 
@@ -1710,6 +1711,239 @@ pub unsafe fn vec_dot_q6_k_q8_k_2rows_1input(
     (sum0, sum1)
 }
 
+/// Q6_K × Q8_K two-row dot product with single input using MMLA (i8mm)
+/// Computes two output rows from one input using Matrix Multiply Accumulate instructions.
+/// This is significantly faster than the SDOT version on M1/M2/M3.
+/// Returns (sum0, sum1) for the two rows.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,i8mm")]
+#[allow(unsafe_op_in_unsafe_fn)]
+pub unsafe fn vec_dot_q6_k_q8_k_2rows_1input_mmla(
+    x0: &[BlockQ6_K],
+    x1: &[BlockQ6_K],
+    y: &[BlockQ8_K],
+) -> (f32, f32) {
+    let nb = x0.len();
+    debug_assert_eq!(nb, x1.len());
+    debug_assert_eq!(nb, y.len());
+
+    let m4b = vdupq_n_u8(0x0F);
+    let mone = vdupq_n_u8(0x30); // For extracting high 2 bits with bias
+
+    let mut sum0 = 0.0f32;
+    let mut sum1 = 0.0f32;
+
+    for i in 0..nb {
+        let x0_i = x0.get_unchecked(i);
+        let x1_i = x1.get_unchecked(i);
+        let y_i = y.get_unchecked(i);
+
+        let d0 = y_i.d * fp16_to_fp32(x0_i.d);
+        let d1 = y_i.d * fp16_to_fp32(x1_i.d);
+
+        let mut ql0 = x0_i.ql.as_ptr();
+        let mut qh0 = x0_i.qh.as_ptr();
+        let mut ql1 = x1_i.ql.as_ptr();
+        let mut qh1 = x1_i.qh.as_ptr();
+        let mut qy = y_i.qs.as_ptr();
+
+        let mut isum0 = 0i32;
+        let mut isum1 = 0i32;
+
+        // Process 8 blocks per iteration, total 16 blocks
+        for _j in 0..2 {
+            let mut vx0: [int8x16_t; 8] = [vdupq_n_s8(0); 8];
+            let mut vx1: [int8x16_t; 8] = [vdupq_n_s8(0); 8];
+
+            // De-quantize vx0[8] (row 0)
+            {
+                let qh_bits = vld1q_u8_x2(qh0);
+                let ql_bits = vld1q_u8_x4(ql0);
+
+                // Blocks 0-3: low nibbles with high bits shifted
+                vx0[0] = vreinterpretq_s8_u8(vorrq_u8(
+                    vandq_u8(ql_bits.0, m4b),
+                    vandq_u8(mone, vshlq_n_u8(qh_bits.0, 4)),
+                ));
+                vx0[1] = vreinterpretq_s8_u8(vorrq_u8(
+                    vandq_u8(ql_bits.1, m4b),
+                    vandq_u8(mone, vshlq_n_u8(qh_bits.1, 4)),
+                ));
+                vx0[2] = vreinterpretq_s8_u8(vorrq_u8(
+                    vandq_u8(ql_bits.2, m4b),
+                    vandq_u8(mone, vshlq_n_u8(qh_bits.0, 2)),
+                ));
+                vx0[3] = vreinterpretq_s8_u8(vorrq_u8(
+                    vandq_u8(ql_bits.3, m4b),
+                    vandq_u8(mone, vshlq_n_u8(qh_bits.1, 2)),
+                ));
+
+                // Blocks 4-7: high nibbles with high bits (already positioned)
+                vx0[4] = vreinterpretq_s8_u8(vorrq_u8(
+                    vshrq_n_u8(ql_bits.0, 4),
+                    vandq_u8(mone, qh_bits.0),
+                ));
+                vx0[5] = vreinterpretq_s8_u8(vorrq_u8(
+                    vshrq_n_u8(ql_bits.1, 4),
+                    vandq_u8(mone, qh_bits.1),
+                ));
+                vx0[6] = vreinterpretq_s8_u8(vorrq_u8(
+                    vshrq_n_u8(ql_bits.2, 4),
+                    vandq_u8(mone, vshrq_n_u8(qh_bits.0, 2)),
+                ));
+                vx0[7] = vreinterpretq_s8_u8(vorrq_u8(
+                    vshrq_n_u8(ql_bits.3, 4),
+                    vandq_u8(mone, vshrq_n_u8(qh_bits.1, 2)),
+                ));
+            }
+
+            // De-quantize vx1[8] (row 1)
+            {
+                let qh_bits = vld1q_u8_x2(qh1);
+                let ql_bits = vld1q_u8_x4(ql1);
+
+                vx1[0] = vreinterpretq_s8_u8(vorrq_u8(
+                    vandq_u8(ql_bits.0, m4b),
+                    vandq_u8(mone, vshlq_n_u8(qh_bits.0, 4)),
+                ));
+                vx1[1] = vreinterpretq_s8_u8(vorrq_u8(
+                    vandq_u8(ql_bits.1, m4b),
+                    vandq_u8(mone, vshlq_n_u8(qh_bits.1, 4)),
+                ));
+                vx1[2] = vreinterpretq_s8_u8(vorrq_u8(
+                    vandq_u8(ql_bits.2, m4b),
+                    vandq_u8(mone, vshlq_n_u8(qh_bits.0, 2)),
+                ));
+                vx1[3] = vreinterpretq_s8_u8(vorrq_u8(
+                    vandq_u8(ql_bits.3, m4b),
+                    vandq_u8(mone, vshlq_n_u8(qh_bits.1, 2)),
+                ));
+
+                vx1[4] = vreinterpretq_s8_u8(vorrq_u8(
+                    vshrq_n_u8(ql_bits.0, 4),
+                    vandq_u8(mone, qh_bits.0),
+                ));
+                vx1[5] = vreinterpretq_s8_u8(vorrq_u8(
+                    vshrq_n_u8(ql_bits.1, 4),
+                    vandq_u8(mone, qh_bits.1),
+                ));
+                vx1[6] = vreinterpretq_s8_u8(vorrq_u8(
+                    vshrq_n_u8(ql_bits.2, 4),
+                    vandq_u8(mone, vshrq_n_u8(qh_bits.0, 2)),
+                ));
+                vx1[7] = vreinterpretq_s8_u8(vorrq_u8(
+                    vshrq_n_u8(ql_bits.3, 4),
+                    vandq_u8(mone, vshrq_n_u8(qh_bits.1, 2)),
+                ));
+            }
+
+            // Process 16 elements per iteration with MMLA
+            for k in 0..8 {
+                let blk = _j * 8 + k;
+
+                // Load 16 bytes of input
+                let vy = vld1q_s8(qy.add(k * 16));
+
+                // Interleave weights from two rows for MMLA
+                // vx_l = [w0_0..w0_7, w1_0..w1_7] (lower 8 bytes of each)
+                // vx_h = [w0_8..w0_15, w1_8..w1_15] (upper 8 bytes of each)
+                let vx0_s64 = vreinterpretq_s64_s8(vx0[k]);
+                let vx1_s64 = vreinterpretq_s64_s8(vx1[k]);
+                let vx_l = vreinterpretq_s8_s64(vzip1q_s64(vx0_s64, vx1_s64));
+                let vx_h = vreinterpretq_s8_s64(vzip2q_s64(vx0_s64, vx1_s64));
+
+                // For single input, we duplicate the input for MMLA
+                // vy_l = [in_0..in_7, in_0..in_7]
+                // vy_h = [in_8..in_15, in_8..in_15]
+                let vy_s64 = vreinterpretq_s64_s8(vy);
+                let vy_l = vreinterpretq_s8_s64(vzip1q_s64(vy_s64, vy_s64));
+                let vy_h = vreinterpretq_s8_s64(vzip2q_s64(vy_s64, vy_s64));
+
+                // MMLA: compute 4 dot products at once
+                // Result[0] = dot(vx_l[0..8], vy_l[0..8]) = dot(w0_0..7, in_0..7)
+                // Result[1] = dot(vx_l[0..8], vy_l[8..16]) = dot(w0_0..7, in_0..7) - duplicate
+                // Result[2] = dot(vx_l[8..16], vy_l[0..8]) = dot(w1_0..7, in_0..7)
+                // Result[3] = dot(vx_l[8..16], vy_l[8..16]) = dot(w1_0..7, in_0..7) - duplicate
+                let mut vr = vdupq_n_s32(0);
+                vr = vmmlaq_s32_manual(vr, vx_l, vy_l);
+                vr = vmmlaq_s32_manual(vr, vx_h, vy_h);
+
+                // Extract unique results and apply scales
+                // vr = [dot(w0_low, in_low), dot(w0_low, in_low), dot(w1_low, in_low), dot(w1_low, in_low)]
+                // After second MMLA with vx_h and vy_h:
+                // vr = [sum_low0, sum_low0, sum_low1, sum_low1] + [sum_high0, sum_high0, sum_high1, sum_high1]
+                // vr = [total0, total0, total1, total1]
+                let scale0 = *x0_i.scales.as_ptr().add(blk) as i32;
+                let scale1 = *x1_i.scales.as_ptr().add(blk) as i32;
+
+                isum0 += vgetq_lane_s32(vr, 0) * scale0;
+                isum1 += vgetq_lane_s32(vr, 2) * scale1;
+            }
+
+            ql0 = ql0.add(64);
+            qh0 = qh0.add(32);
+            ql1 = ql1.add(64);
+            qh1 = qh1.add(32);
+            qy = qy.add(128);
+        }
+
+        // Compute bias correction
+        let q8sums_0 = vld1q_s16(y_i.bsums.as_ptr());
+        let q8sums_1 = vld1q_s16(y_i.bsums.as_ptr().add(8));
+
+        let scales0_vec = vld1q_s8(x0_i.scales.as_ptr());
+        let scales1_vec = vld1q_s8(x1_i.scales.as_ptr());
+
+        let scales0_i16_0 = vmovl_s8(vget_low_s8(scales0_vec));
+        let scales0_i16_1 = vmovl_s8(vget_high_s8(scales0_vec));
+        let scales1_i16_0 = vmovl_s8(vget_low_s8(scales1_vec));
+        let scales1_i16_1 = vmovl_s8(vget_high_s8(scales1_vec));
+
+        // Compute bsums[k] * scales[k] for both rows
+        let prod0 = vaddq_s32(
+            vaddq_s32(
+                vmull_s16(vget_low_s16(q8sums_0), vget_low_s16(scales0_i16_0)),
+                vmull_s16(
+                    vget_high_s16(q8sums_0),
+                    vget_high_s16(scales0_i16_0),
+                ),
+            ),
+            vaddq_s32(
+                vmull_s16(vget_low_s16(q8sums_1), vget_low_s16(scales0_i16_1)),
+                vmull_s16(
+                    vget_high_s16(q8sums_1),
+                    vget_high_s16(scales0_i16_1),
+                ),
+            ),
+        );
+        let prod1 = vaddq_s32(
+            vaddq_s32(
+                vmull_s16(vget_low_s16(q8sums_0), vget_low_s16(scales1_i16_0)),
+                vmull_s16(
+                    vget_high_s16(q8sums_0),
+                    vget_high_s16(scales1_i16_0),
+                ),
+            ),
+            vaddq_s32(
+                vmull_s16(vget_low_s16(q8sums_1), vget_low_s16(scales1_i16_1)),
+                vmull_s16(
+                    vget_high_s16(q8sums_1),
+                    vget_high_s16(scales1_i16_1),
+                ),
+            ),
+        );
+
+        let isum_mins0 = vaddvq_s32(prod0);
+        let isum_mins1 = vaddvq_s32(prod1);
+
+        // Apply bias correction and superblock scales
+        sum0 += d0 * (isum0 - 32 * isum_mins0) as f32;
+        sum1 += d1 * (isum1 - 32 * isum_mins1) as f32;
+    }
+
+    (sum0, sum1)
+}
+
 /// Q5_K × Q8_K two-row dot product with single input
 /// Computes two output rows from one input (for GEMM prefill optimization).
 /// Returns (sum0, sum1) for the two rows.
@@ -1741,6 +1975,13 @@ pub unsafe fn vec_dot_q5_k_q8_k_2rows_1input(
         let x0_i = x0.get_unchecked(i);
         let x1_i = x1.get_unchecked(i);
         let y_i = y.get_unchecked(i);
+
+        // Prefetch next iteration's data to hide memory latency
+        if i + 1 < nb {
+            prefetch_read_l1(x0.get_unchecked(i + 1) as *const _ as *const u8);
+            prefetch_read_l1(x1.get_unchecked(i + 1) as *const _ as *const u8);
+            prefetch_read_l1(y.get_unchecked(i + 1) as *const _ as *const u8);
+        }
 
         let d0 = y_i.d * fp16_to_fp32(x0_i.d);
         let dmin0 = y_i.d * fp16_to_fp32(x0_i.dmin);

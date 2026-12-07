@@ -6,9 +6,6 @@
 
 #![allow(unsafe_op_in_unsafe_fn)]
 
-#[cfg(target_arch = "aarch64")]
-use std::arch::aarch64::*;
-
 use crate::types::{BlockQ5_K, BlockQ8_K, QK_K};
 
 #[cfg(target_arch = "aarch64")]

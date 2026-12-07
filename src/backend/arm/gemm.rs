@@ -11,10 +11,10 @@ use crate::types::{
 };
 
 use super::vec_dot::{
-    vec_dot_iq4_xs_q8_k, vec_dot_q4_0_q8_0, vec_dot_q4_k_q8_k,
+    has_mmla, vec_dot_iq4_xs_q8_k, vec_dot_q4_0_q8_0, vec_dot_q4_k_q8_k,
     vec_dot_q4_k_q8_k_2rows_1input, vec_dot_q5_k_q8_k,
-    vec_dot_q5_k_q8_k_2rows_1input, vec_dot_q5_k_q8_k_raw, vec_dot_q6_k_q8_k,
-    vec_dot_q6_k_q8_k_2rows_1input,
+    vec_dot_q5_k_q8_k_2rows_1input, vec_dot_q6_k_q8_k,
+    vec_dot_q6_k_q8_k_2rows_1input, vec_dot_q6_k_q8_k_2rows_1input_mmla,
 };
 
 // Block-tiling for prefill: larger blocks for better cache utilization
@@ -611,11 +611,21 @@ pub fn mul_mat_q6_k(
                             as *const BlockQ6_K,
                         work.nb,
                     );
-                    let (r0, r1) = vec_dot_q6_k_q8_k_2rows_1input(
-                        row0_blocks,
-                        row1_blocks,
-                        input_slice,
-                    );
+                    let (r0, r1) = if has_mmla() {
+                        // Use MMLA (i8mm) version for better performance on M1/M2/M3
+                        vec_dot_q6_k_q8_k_2rows_1input_mmla(
+                            row0_blocks,
+                            row1_blocks,
+                            input_slice,
+                        )
+                    } else {
+                        // Fallback to SDOT version
+                        vec_dot_q6_k_q8_k_2rows_1input(
+                            row0_blocks,
+                            row1_blocks,
+                            input_slice,
+                        )
+                    };
                     *output_ptr
                         .add(token_idx * work.out_features + row_start + i) =
                         r0;
@@ -1117,7 +1127,33 @@ pub fn mul_mat_q5_k_parallel_safe(
                         work.nb,
                     );
 
-                    for ir0 in iir0..ir0_end_block {
+                    // Process two rows at a time for better memory bandwidth
+                    let mut ir0 = iir0;
+                    while ir0 + 1 < ir0_end_block {
+                        let row0_blocks: &[BlockQ5_K] =
+                            std::slice::from_raw_parts(
+                                weight_ptr.add(ir0 * work.row_stride)
+                                    as *const BlockQ5_K,
+                                work.nb,
+                            );
+                        let row1_blocks: &[BlockQ5_K] =
+                            std::slice::from_raw_parts(
+                                weight_ptr.add((ir0 + 1) * work.row_stride)
+                                    as *const BlockQ5_K,
+                                work.nb,
+                            );
+                        let (r0, r1) = vec_dot_q5_k_q8_k_2rows_1input(
+                            row0_blocks,
+                            row1_blocks,
+                            input_slice,
+                        );
+                        tmp[(ir1 - iir1) * BLCK_0 + (ir0 - iir0)] = r0;
+                        tmp[(ir1 - iir1) * BLCK_0 + (ir0 + 1 - iir0)] = r1;
+                        ir0 += 2;
+                    }
+
+                    // Handle remaining row
+                    if ir0 < ir0_end_block {
                         let row_blocks: &[BlockQ5_K] =
                             std::slice::from_raw_parts(
                                 weight_ptr.add(ir0 * work.row_stride)
@@ -1731,7 +1767,18 @@ impl GemmOp {
 
 use crate::types::QuantType;
 
-/// Work function for GEMM within graph execution
+/// Work function for a single GEMM operation
+/// Takes (chunk_idx, tid, op_ptr) where op_ptr points to a single GemmOp
+pub unsafe fn gemm_single_work_fn(
+    chunk_idx: usize,
+    tid: usize,
+    op_ptr: *const u8,
+) {
+    let op = &*(op_ptr as *const GemmOp);
+    execute_gemm_chunk(op, chunk_idx, tid);
+}
+
+/// Work function for GEMM within graph execution (legacy, combines all ops into one)
 /// Takes (global_chunk_idx, tid, ops_ptr) where global_chunk_idx is across all GEMM ops
 pub unsafe fn gemm_graph_work_fn(
     global_chunk_idx: usize,
@@ -1793,16 +1840,39 @@ unsafe fn execute_gemm_chunk(op: &GemmOp, chunk_idx: usize, _tid: usize) {
             let ir0_end_block = (iir0 + BLK_0).min(ir0_end);
 
             // Inner loop: compute 16x16 block
-            // Weights are reused across all tokens in this block
+            // Loop order: tokens outer, rows inner - matches llama.cpp
+            // This allows weight prefetcher to work on consecutive rows
             for ir1 in iir1..ir1_end_block {
                 let input_slice = std::slice::from_raw_parts(
                     input_ptr.add(ir1 * op.nb),
                     op.nb,
                 );
 
-                for ir0 in iir0..ir0_end_block {
-                    match op.quant_type {
-                        QuantType::Q4_K => {
+                match op.quant_type {
+                    QuantType::Q4_K => {
+                        // Process two rows at a time for better memory bandwidth
+                        let mut ir0 = iir0;
+                        while ir0 + 1 < ir0_end_block {
+                            let row0: &[BlockQ4_K] = std::slice::from_raw_parts(
+                                weight_ptr.add(ir0 * op.row_stride)
+                                    as *const BlockQ4_K,
+                                op.nb,
+                            );
+                            let row1: &[BlockQ4_K] = std::slice::from_raw_parts(
+                                weight_ptr.add((ir0 + 1) * op.row_stride)
+                                    as *const BlockQ4_K,
+                                op.nb,
+                            );
+                            let (r0, r1) = vec_dot_q4_k_q8_k_2rows_1input(
+                                row0,
+                                row1,
+                                input_slice,
+                            );
+                            tmp[(ir1 - iir1) * BLK_0 + (ir0 - iir0)] = r0;
+                            tmp[(ir1 - iir1) * BLK_0 + (ir0 + 1 - iir0)] = r1;
+                            ir0 += 2;
+                        }
+                        if ir0 < ir0_end_block {
                             let row: &[BlockQ4_K] = std::slice::from_raw_parts(
                                 weight_ptr.add(ir0 * op.row_stride)
                                     as *const BlockQ4_K,
@@ -1811,7 +1881,45 @@ unsafe fn execute_gemm_chunk(op: &GemmOp, chunk_idx: usize, _tid: usize) {
                             tmp[(ir1 - iir1) * BLK_0 + (ir0 - iir0)] =
                                 vec_dot_q4_k_q8_k(row, input_slice);
                         }
-                        QuantType::Q5_K => {
+                    }
+                    QuantType::Q5_K => {
+                        // Process two rows at a time for better memory bandwidth
+                        let mut ir0 = iir0;
+                        while ir0 + 1 < ir0_end_block {
+                            // Prefetch weight rows ahead of time
+                            if ir0 + 3 < ir0_end_block {
+                                use std::arch::asm;
+                                let prefetch_ptr =
+                                    weight_ptr.add((ir0 + 2) * op.row_stride);
+                                unsafe {
+                                    asm!(
+                                        "prfm pldl1keep, [{0}]",
+                                        "prfm pldl1keep, [{0}, #64]",
+                                        in(reg) prefetch_ptr,
+                                        options(nomem, preserves_flags)
+                                    );
+                                }
+                            }
+                            let row0: &[BlockQ5_K] = std::slice::from_raw_parts(
+                                weight_ptr.add(ir0 * op.row_stride)
+                                    as *const BlockQ5_K,
+                                op.nb,
+                            );
+                            let row1: &[BlockQ5_K] = std::slice::from_raw_parts(
+                                weight_ptr.add((ir0 + 1) * op.row_stride)
+                                    as *const BlockQ5_K,
+                                op.nb,
+                            );
+                            let (r0, r1) = vec_dot_q5_k_q8_k_2rows_1input(
+                                row0,
+                                row1,
+                                input_slice,
+                            );
+                            tmp[(ir1 - iir1) * BLK_0 + (ir0 - iir0)] = r0;
+                            tmp[(ir1 - iir1) * BLK_0 + (ir0 + 1 - iir0)] = r1;
+                            ir0 += 2;
+                        }
+                        if ir0 < ir0_end_block {
                             let row: &[BlockQ5_K] = std::slice::from_raw_parts(
                                 weight_ptr.add(ir0 * op.row_stride)
                                     as *const BlockQ5_K,
@@ -1820,7 +1928,39 @@ unsafe fn execute_gemm_chunk(op: &GemmOp, chunk_idx: usize, _tid: usize) {
                             tmp[(ir1 - iir1) * BLK_0 + (ir0 - iir0)] =
                                 vec_dot_q5_k_q8_k(row, input_slice);
                         }
-                        QuantType::Q6_K => {
+                    }
+                    QuantType::Q6_K => {
+                        // Process two rows at a time for better memory bandwidth
+                        let mut ir0 = iir0;
+                        while ir0 + 1 < ir0_end_block {
+                            let row0: &[BlockQ6_K] = std::slice::from_raw_parts(
+                                weight_ptr.add(ir0 * op.row_stride)
+                                    as *const BlockQ6_K,
+                                op.nb,
+                            );
+                            let row1: &[BlockQ6_K] = std::slice::from_raw_parts(
+                                weight_ptr.add((ir0 + 1) * op.row_stride)
+                                    as *const BlockQ6_K,
+                                op.nb,
+                            );
+                            let (r0, r1) = if has_mmla() {
+                                vec_dot_q6_k_q8_k_2rows_1input_mmla(
+                                    row0,
+                                    row1,
+                                    input_slice,
+                                )
+                            } else {
+                                vec_dot_q6_k_q8_k_2rows_1input(
+                                    row0,
+                                    row1,
+                                    input_slice,
+                                )
+                            };
+                            tmp[(ir1 - iir1) * BLK_0 + (ir0 - iir0)] = r0;
+                            tmp[(ir1 - iir1) * BLK_0 + (ir0 + 1 - iir0)] = r1;
+                            ir0 += 2;
+                        }
+                        if ir0 < ir0_end_block {
                             let row: &[BlockQ6_K] = std::slice::from_raw_parts(
                                 weight_ptr.add(ir0 * op.row_stride)
                                     as *const BlockQ6_K,
@@ -1829,8 +1969,8 @@ unsafe fn execute_gemm_chunk(op: &GemmOp, chunk_idx: usize, _tid: usize) {
                             tmp[(ir1 - iir1) * BLK_0 + (ir0 - iir0)] =
                                 vec_dot_q6_k_q8_k(row, input_slice);
                         }
-                        _ => {}
                     }
+                    _ => {}
                 }
             }
 

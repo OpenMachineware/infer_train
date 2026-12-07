@@ -7,21 +7,6 @@ use crate::types::fp16_to_fp32;
 use crate::types::{BlockQ5_K, BlockQ6_K, BlockQ8_K, QK_K};
 use std::arch::aarch64::*;
 
-/// Macro for inline SDOT instruction (zero function call overhead)
-macro_rules! vdotq_s32_inline {
-    ($acc:expr, $a:expr, $b:expr) => {{
-        let mut result = $acc;
-        ::std::arch::asm!(
-            "sdot {0}.4s, {1}.16b, {2}.16b",
-            inout(vreg) result,
-            in(vreg) $a,
-            in(vreg) $b,
-            options(pure, nomem, preserves_flags)
-        );
-        result
-    }};
-}
-
 /// Tile dimensions
 const TILE_K: usize = 256; // one QK_K block
 const MICRO: usize = 16; // microtile edge

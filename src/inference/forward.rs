@@ -805,7 +805,9 @@ impl ForwardExecutor {
 
         let in_features = match quant_format {
             QuantFormat::Q8_0 => ((normed_len + QK8_0 - 1) / QK8_0) * QK8_0,
-            QuantFormat::Q8_K => ((normed_len + QK_K - 1) / QK_K) * QK_K,
+            QuantFormat::Q8_K | QuantFormat::Q8_Kx4 => {
+                ((normed_len + QK_K - 1) / QK_K) * QK_K
+            }
             QuantFormat::None => normed_len,
         };
 
@@ -1042,7 +1044,9 @@ impl ForwardExecutor {
 
         let ffn_in_features = match ffn_quant_format {
             QuantFormat::Q8_0 => ((ffn_normed_len + QK8_0 - 1) / QK8_0) * QK8_0,
-            QuantFormat::Q8_K => ((ffn_normed_len + QK_K - 1) / QK_K) * QK_K,
+            QuantFormat::Q8_K | QuantFormat::Q8_Kx4 => {
+                ((ffn_normed_len + QK_K - 1) / QK_K) * QK_K
+            }
             QuantFormat::None => ffn_normed_len,
         };
 
@@ -1810,7 +1814,7 @@ impl ForwardExecutor {
                 output,
                 n_threads,
             ),
-            QuantFormat::Q8_K => linear::linear_q8_k(
+            QuantFormat::Q8_K | QuantFormat::Q8_Kx4 => linear::linear_q8_k(
                 &self.quant_buf.q8_k,
                 self.quant_buf.q8_k.len() * QK_K,
                 weight_data,
@@ -1853,7 +1857,9 @@ impl ForwardExecutor {
         }
 
         let nb = match quant_format {
-            QuantFormat::Q8_K => (in_features + QK_K - 1) / QK_K,
+            QuantFormat::Q8_K | QuantFormat::Q8_Kx4 => {
+                (in_features + QK_K - 1) / QK_K
+            }
             QuantFormat::Q8_0 => (in_features + QK8_0 - 1) / QK8_0,
             QuantFormat::None => return Err("No quantized input".into()),
         };
@@ -1880,7 +1886,8 @@ impl ForwardExecutor {
                 stride
             } else {
                 match quant_format {
-                    QuantFormat::Q8_K => match quant_type {
+                    QuantFormat::Q8_K | QuantFormat::Q8_Kx4 => match quant_type
+                    {
                         crate::types::QuantType::Q5_K => {
                             nb * std::mem::size_of::<crate::types::BlockQ5_K>()
                         }
@@ -1904,7 +1911,9 @@ impl ForwardExecutor {
             };
 
             let input_ptr = match quant_format {
-                QuantFormat::Q8_K => self.quant_buf.q8_k.as_ptr() as *const u8,
+                QuantFormat::Q8_K | QuantFormat::Q8_Kx4 => {
+                    self.quant_buf.q8_k.as_ptr() as *const u8
+                }
                 QuantFormat::Q8_0 => self.quant_buf.q8_0.as_ptr() as *const u8,
                 QuantFormat::None => return Err("No quantized input".into()),
             };
@@ -1972,7 +1981,7 @@ impl ForwardExecutor {
                 n_tokens,
                 self.n_threads_batch,
             ),
-            QuantFormat::Q8_K => {
+            QuantFormat::Q8_K | QuantFormat::Q8_Kx4 => {
                 linear::linear_q8_k_batch(
                     &self.quant_buf_batch.q8_k,
                     weight_data,
