@@ -91,6 +91,7 @@ half = { version = "2.4", features = ["num-traits", "use-intrinsics"] }
 log = { version = "0.4", features = ["release_max_level_off"] }
 memmap2 = "0.9"
 minijinja = "2.0"
+num_cpus = "1.17.0"
 once_cell = "1"
 rand = "0.8"
 serde = { version = "1.0", features = ["derive"] }
@@ -120,6 +121,9 @@ path = "tests/test_q5k_vecdot.rs"
 name = "verify_q5k"
 path = "tests/verify_q5k.rs"
 
+[[bin]]
+name = "test_interleaved_gemm"
+path = "tests/test_interleaved_gemm.rs"
 
 [[bin]]
 name = "check_weights"
@@ -366,3 +370,7 @@ path = "tools/flash_attn_kv_test.rs"
 [[bin]]
 name = "prefill_breakdown"
 path = "tools/prefill_breakdown.rs"
+
+[[bin]]
+name = "prefill_perf_compare"
+path = "tools/prefill_perf_compare.rs"

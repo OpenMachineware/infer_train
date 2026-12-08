@@ -5,6 +5,11 @@
 //!
 //! Usage:
 //!   infer-train-bench -m <model.gguf> -p 512 -n 128
+//!
+//! Matches llama-bench behavior:
+//! - Warmup: full prompt + 1 token generation
+//! - Uses average ± stdev for results
+//! - Separate pp and tg tests
 
 use clap::Parser;
 use infer_train::inference::{ForwardExecutor, SimpleModel};
@@ -38,11 +43,27 @@ struct Args {
     threads: usize,
 }
 
+/// Calculate average of a slice
+fn avg(values: &[f64]) -> f64 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    values.iter().sum::<f64>() / values.len() as f64
+}
+
+/// Calculate standard deviation of a slice
+fn stdev(values: &[f64]) -> f64 {
+    if values.len() <= 1 {
+        return 0.0;
+    }
+    let mean = avg(values);
+    let variance = values.iter().map(|x| (x - mean).powi(2)).sum::<f64>()
+        / (values.len() - 1) as f64;
+    variance.sqrt()
+}
+
 fn main() {
     let args = Args::parse();
-
-    println!("| model | backend | threads | test | t/s |");
-    println!("|-------|---------|---------|------|-----|");
 
     // Load model once
     let gguf = GgufFile::load(&args.model).expect("Failed to load GGUF");
@@ -54,90 +75,115 @@ fn main() {
     let model_name = gguf
         .kv
         .get("general.name")
-        .map(|v| format!("{:?}", v))
+        .and_then(|v| match v {
+            infer_train::model::GgufValue::String(s) => Some(s.clone()),
+            _ => None,
+        })
         .unwrap_or_else(|| "unknown".to_string());
 
-    // Create executor once (warmup included)
+    // Get actual thread count
+    let actual_threads =
+        if args.threads == 0 { num_cpus::get() } else { args.threads };
+
+    // Create executor
     let mut executor =
         ForwardExecutor::new_with_threads(model, args.threads, args.threads);
-
-    // Enable timing for performance analysis
     executor.enable_timing();
 
-    // Warmup
-    let prompt_tokens: Vec<u32> = (0..args.n_prompt).map(|_| 1).collect();
-    if args.n_prompt > 1 {
-        let _ = executor.forward_batch(&prompt_tokens);
-    } else {
-        let _ = executor.forward(1);
-    }
-    for _ in 0..args.n_gen.min(10) {
-        let _ = executor.forward(1);
-    }
+    // Print header
+    println!("| model | backend | threads | test | t/s |");
+    println!("|-------|---------|---------|------|-----|");
 
-    // Reset executor state for measurement
-    executor.reset();
-
-    // Measurement
-    let mut pp_times = Vec::new();
-    let mut tg_times = Vec::new();
-
-    for i in 0..args.reps {
+    // ========== Prompt (prefill) test ==========
+    if args.n_prompt > 0 {
+        // Warmup: process full prompt (matches llama-bench)
+        let warmup_tokens: Vec<u32> = (0..args.n_prompt).map(|_| 1).collect();
+        if args.n_prompt > 1 {
+            let _ = executor.forward_batch(&warmup_tokens);
+        } else {
+            let _ = executor.forward(1);
+        }
         executor.reset();
-        let (pp_time, tg_time) =
-            run_benchmark(&mut executor, args.n_prompt, args.n_gen);
-        pp_times.push(pp_time);
-        tg_times.push(tg_time);
+
+        // Measurement
+        let mut pp_times = Vec::new();
+        for _ in 0..args.reps {
+            executor.reset();
+            let pp_time = run_prompt_test(&mut executor, args.n_prompt);
+            pp_times.push(pp_time);
+        }
+
+        // Calculate average and stdev
+        let avg_pp = avg(&pp_times);
+        let std_pp = stdev(&pp_times);
+
+        // t/s = tokens / (seconds)
+        let pp_tps = args.n_prompt as f64 / (avg_pp / 1000.0);
+        let pp_tps_std = args.n_prompt as f64 * (std_pp / 1000.0)
+            / (avg_pp / 1000.0).powi(2);
+
+        println!(
+            "| {} | CPU | {} | pp{} | {:.2} ± {:.2} |",
+            model_name, actual_threads, args.n_prompt, pp_tps, pp_tps_std
+        );
     }
 
-    // Calculate average
-    let avg_pp = pp_times.iter().sum::<f64>() / pp_times.len() as f64;
-    let avg_tg = tg_times.iter().sum::<f64>() / tg_times.len() as f64;
+    // ========== Generation (decode) test ==========
+    if args.n_gen > 0 {
+        // Warmup: generate just 1 token (matches llama-bench)
+        let _ = executor.forward(1);
+        executor.reset();
 
-    let pp_tps = args.n_prompt as f64 / (avg_pp / 1000.0);
-    let tg_tps = args.n_gen as f64 / (avg_tg / 1000.0);
+        // Measurement
+        let mut tg_times = Vec::new();
+        for _ in 0..args.reps {
+            executor.reset();
+            let tg_time = run_gen_test(&mut executor, args.n_gen);
+            tg_times.push(tg_time);
+        }
 
-    println!(
-        "| {} | CPU | {} | pp{} | {:.2} |",
-        model_name, args.threads, args.n_prompt, pp_tps
-    );
-    println!(
-        "| {} | CPU | {} | tg{} | {:.2} |",
-        model_name, args.threads, args.n_gen, tg_tps
-    );
+        // Calculate average and stdev
+        let avg_tg = avg(&tg_times);
+        let std_tg = stdev(&tg_times);
+
+        // t/s = tokens / (seconds)
+        let tg_tps = args.n_gen as f64 / (avg_tg / 1000.0);
+        let tg_tps_std =
+            args.n_gen as f64 * (std_tg / 1000.0) / (avg_tg / 1000.0).powi(2);
+
+        println!(
+            "| {} | CPU | {} | tg{} | {:.2} ± {:.2} |",
+            model_name, actual_threads, args.n_gen, tg_tps, tg_tps_std
+        );
+    }
 
     // Print timing breakdown
     if let Some(timing) = executor.timing() {
+        println!();
         timing.print_summary();
     }
 }
 
-fn run_benchmark(
-    executor: &mut ForwardExecutor,
-    n_prompt: usize,
-    n_gen: usize,
-) -> (f64, f64) {
-    // Create dummy prompt tokens (just use token 1 repeated)
+/// Run a single prompt test iteration
+/// Returns time in milliseconds
+fn run_prompt_test(executor: &mut ForwardExecutor, n_prompt: usize) -> f64 {
     let prompt_tokens: Vec<u32> = (0..n_prompt).map(|_| 1).collect();
 
-    // Prefill
-    let pp_start = Instant::now();
+    let start = Instant::now();
     if n_prompt > 1 {
         executor.forward_batch(&prompt_tokens).expect("Prefill failed");
     } else {
         executor.forward(prompt_tokens[0]).expect("Prefill failed");
     }
-    let pp_time = pp_start.elapsed().as_millis() as f64;
+    start.elapsed().as_micros() as f64 / 1000.0
+}
 
-    // Decode (use fixed token for benchmarking, no sampling overhead)
-    let tg_start = Instant::now();
-    let mut last_token = *prompt_tokens.last().unwrap();
+/// Run a single generation test iteration
+/// Returns time in milliseconds
+fn run_gen_test(executor: &mut ForwardExecutor, n_gen: usize) -> f64 {
+    let start = Instant::now();
     for _ in 0..n_gen {
-        let _ = executor.forward(last_token).expect("Forward failed");
-        // Don't sample, just use a fixed token to avoid argmax overhead
-        last_token = 1;
+        let _ = executor.forward(1).expect("Forward failed");
     }
-    let tg_time = tg_start.elapsed().as_millis() as f64;
-
-    (pp_time, tg_time)
+    start.elapsed().as_micros() as f64 / 1000.0
 }
