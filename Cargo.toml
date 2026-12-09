@@ -225,6 +225,18 @@ name = "gemm_kernel_compare"
 path = "tools/gemm_kernel_compare.rs"
 
 [[bin]]
+name = "gemm_perf_all"
+path = "tools/gemm_perf_all.rs"
+
+[[bin]]
+name = "gemm_overhead"
+path = "tools/gemm_overhead.rs"
+
+[[bin]]
+name = "gemm_full_overhead"
+path = "tools/gemm_full_overhead.rs"
+
+[[bin]]
 name = "gemm_multi_compare"
 path = "tools/gemm_multi_compare.rs"
 
@@ -449,3 +461,15 @@ path = "tests/compare_dequant.rs"
 [[bin]]
 name = "debug_iq4_nl"
 path = "tests/debug_iq4_nl.rs"
+[[bin]]
+name = "gemm_size_test"
+path = "/tmp/gemm_size_test.rs"
+[[bin]]
+name = "gate_up_exact"
+path = "tools/gate_up_exact.rs"
+[[bin]]
+name = "vecdot_perf"
+path = "tools/vecdot_perf.rs"
+[[bin]]
+name = "kernel_vs_prefill"
+path = "tools/kernel_vs_prefill.rs"

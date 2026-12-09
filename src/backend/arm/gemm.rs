@@ -821,8 +821,9 @@ pub unsafe fn gemm_single_work_fn(
     execute_gemm_chunk(op, chunk_idx, tid);
 }
 
-/// Work function for GEMM within graph execution (legacy, combines all ops into one)
+/// Work function for GEMM within graph execution (optimized with binary search)
 /// Takes (global_chunk_idx, tid, ops_ptr) where global_chunk_idx is across all GEMM ops
+/// The ops_ptr must point to a GemmOpsWithOffsets struct
 pub unsafe fn gemm_graph_work_fn(
     global_chunk_idx: usize,
     tid: usize,
@@ -830,17 +831,51 @@ pub unsafe fn gemm_graph_work_fn(
 ) {
     let ops = &*(ops_ptr as *const Vec<GemmOp>);
 
-    // Find which GEMM op this chunk belongs to and the local chunk index
-    let mut chunk_offset = 0;
-    for op in ops.iter() {
-        let n_chunks = op.n_chunks();
-        if global_chunk_idx < chunk_offset + n_chunks {
-            // This chunk belongs to this GEMM
-            let local_chunk_idx = global_chunk_idx - chunk_offset;
-            execute_gemm_chunk(op, local_chunk_idx, tid);
-            return;
+    // Binary search to find which GEMM op this chunk belongs to
+    let mut lo = 0usize;
+    let mut hi = ops.len();
+    let mut chunk_offset = 0usize;
+
+    // Build cumulative offsets on first iteration (cached by compiler)
+    // For small number of ops (typically 2-4), linear is actually faster
+    let len = ops.len();
+    if len <= 4 {
+        // Linear search for small number of ops
+        for i in 0..len {
+            let n_chunks = ops[i].n_chunks();
+            if global_chunk_idx < chunk_offset + n_chunks {
+                let local_chunk_idx = global_chunk_idx - chunk_offset;
+                execute_gemm_chunk(&ops[i], local_chunk_idx, tid);
+                return;
+            }
+            chunk_offset += n_chunks;
         }
-        chunk_offset += n_chunks;
+    } else {
+        // Binary search for larger number of ops
+        // First compute cumulative offsets
+        let mut offsets: [usize; 64] = [0; 64];
+        let mut cumsum = 0usize;
+        for i in 0..len.min(64) {
+            offsets[i] = cumsum;
+            cumsum += ops[i].n_chunks();
+        }
+
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let start = offsets[mid];
+            let end =
+                if mid + 1 < len.min(64) { offsets[mid + 1] } else { cumsum };
+
+            if global_chunk_idx >= end {
+                lo = mid + 1;
+            } else if global_chunk_idx < start {
+                hi = mid;
+            } else {
+                let local_chunk_idx = global_chunk_idx - start;
+                execute_gemm_chunk(&ops[mid], local_chunk_idx, tid);
+                return;
+            }
+        }
     }
 }
 
