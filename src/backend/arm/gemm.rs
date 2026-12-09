@@ -221,16 +221,16 @@ unsafe fn gemm_q5_k_one_chunk(
             let n_rows = ir0_block_end - iir0;
 
             for ir1 in iir1..ir1_block_end {
-                let input_slice =
-                    std::slice::from_raw_parts(input_ptr.add(ir1 * nb), nb);
+                let input_ptr_offset = input_ptr.add(ir1 * nb) as *const u8;
 
-                // Compute into tmp array
+                // Compute into tmp array using raw pointer interface (zero overhead)
                 for (idx, ir0) in (iir0..ir0_block_end).enumerate() {
-                    let row_blocks: &[BlockQ5_K] = std::slice::from_raw_parts(
-                        weight_ptr.add(ir0 * row_stride) as *const BlockQ5_K,
+                    let weight_ptr_offset = weight_ptr.add(ir0 * row_stride);
+                    tmp[idx] = super::vec_dot::vec_dot_q5_k_q8_k_raw(
+                        weight_ptr_offset,
+                        input_ptr_offset,
                         nb,
                     );
-                    tmp[idx] = vec_dot_q5_k_q8_k(row_blocks, input_slice);
                 }
 
                 // Batch write to output
@@ -741,7 +741,7 @@ pub fn mul_mat_q4_0(
 /// GEMM operation for batch execution
 /// Stores all parameters needed to execute a single GEMM
 #[repr(C)]
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 pub struct GemmOp {
     pub weight_ptr: usize,
     pub input_ptr: usize,
@@ -821,61 +821,35 @@ pub unsafe fn gemm_single_work_fn(
     execute_gemm_chunk(op, chunk_idx, tid);
 }
 
-/// Work function for GEMM within graph execution (optimized with binary search)
-/// Takes (global_chunk_idx, tid, ops_ptr) where global_chunk_idx is across all GEMM ops
-/// The ops_ptr must point to a GemmOpsWithOffsets struct
+/// Wrapper for passing GemmOp slice to work function
+#[repr(C)]
+pub struct GemmOpsPtr {
+    pub ptr: *const GemmOp,
+    pub len: usize,
+}
+
+/// Work function for GEMM within graph execution
+/// Takes (global_chunk_idx, tid, ops_ptr) where ops_ptr points to GemmOpsPtr
 pub unsafe fn gemm_graph_work_fn(
     global_chunk_idx: usize,
     tid: usize,
     ops_ptr: *const u8,
 ) {
-    let ops = &*(ops_ptr as *const Vec<GemmOp>);
+    let wrapper = &*(ops_ptr as *const GemmOpsPtr);
+    let ops = std::slice::from_raw_parts(wrapper.ptr, wrapper.len);
 
-    // Binary search to find which GEMM op this chunk belongs to
-    let mut lo = 0usize;
-    let mut hi = ops.len();
+    // Linear search for small number of ops (typically 2-4)
+    let len = ops.len();
     let mut chunk_offset = 0usize;
 
-    // Build cumulative offsets on first iteration (cached by compiler)
-    // For small number of ops (typically 2-4), linear is actually faster
-    let len = ops.len();
-    if len <= 4 {
-        // Linear search for small number of ops
-        for i in 0..len {
-            let n_chunks = ops[i].n_chunks();
-            if global_chunk_idx < chunk_offset + n_chunks {
-                let local_chunk_idx = global_chunk_idx - chunk_offset;
-                execute_gemm_chunk(&ops[i], local_chunk_idx, tid);
-                return;
-            }
-            chunk_offset += n_chunks;
+    for i in 0..len {
+        let n_chunks = ops[i].n_chunks();
+        if global_chunk_idx < chunk_offset + n_chunks {
+            let local_chunk_idx = global_chunk_idx - chunk_offset;
+            execute_gemm_chunk(&ops[i], local_chunk_idx, tid);
+            return;
         }
-    } else {
-        // Binary search for larger number of ops
-        // First compute cumulative offsets
-        let mut offsets: [usize; 64] = [0; 64];
-        let mut cumsum = 0usize;
-        for i in 0..len.min(64) {
-            offsets[i] = cumsum;
-            cumsum += ops[i].n_chunks();
-        }
-
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            let start = offsets[mid];
-            let end =
-                if mid + 1 < len.min(64) { offsets[mid + 1] } else { cumsum };
-
-            if global_chunk_idx >= end {
-                lo = mid + 1;
-            } else if global_chunk_idx < start {
-                hi = mid;
-            } else {
-                let local_chunk_idx = global_chunk_idx - start;
-                execute_gemm_chunk(&ops[mid], local_chunk_idx, tid);
-                return;
-            }
-        }
+        chunk_offset += n_chunks;
     }
 }
 

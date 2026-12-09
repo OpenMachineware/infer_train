@@ -233,6 +233,10 @@ name = "gemm_overhead"
 path = "tools/gemm_overhead.rs"
 
 [[bin]]
+name = "interleaved_vs_standard"
+path = "tools/interleaved_vs_standard.rs"
+
+[[bin]]
 name = "gemm_full_overhead"
 path = "tools/gemm_full_overhead.rs"
 
