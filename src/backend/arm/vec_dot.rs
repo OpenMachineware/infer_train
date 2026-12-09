@@ -2248,6 +2248,99 @@ pub fn vec_dot_q4_0_q8_0(x: &[BlockQ4_0], y: &[BlockQ8_0]) -> f32 {
     sum
 }
 
+/// IQ4_NL × Q8_0 vector dot product (NEON implementation)
+/// Uses KVALUES lookup table for non-linear quantization
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,dotprod")]
+#[allow(unsafe_op_in_unsafe_fn)]
+pub unsafe fn vec_dot_iq4_nl_q8_0_neon(
+    x: &[BlockIQ4NL],
+    y: &[BlockQ8_0],
+) -> f32 {
+    let nb = x.len();
+    assert_eq!(nb, y.len());
+
+    let values = vld1q_s8(KVALUES_IQ4NL_I8.as_ptr());
+    let m4b = vdupq_n_u8(0x0F);
+
+    let mut sumf = 0.0f32;
+    let mut ib = 0;
+
+    // Process 2 blocks at a time
+    while ib + 1 < nb {
+        let q4bits_0 = vld1q_u8(x[ib].qs.as_ptr());
+        let q4bits_1 = vld1q_u8(x[ib + 1].qs.as_ptr());
+        let q8b_0 = vld1q_s8(y[ib].qs.as_ptr());
+        let q8b_1 = vld1q_s8(y[ib].qs.as_ptr().add(16));
+        let q8b_2 = vld1q_s8(y[ib + 1].qs.as_ptr());
+        let q8b_3 = vld1q_s8(y[ib + 1].qs.as_ptr().add(16));
+
+        // Lookup 4-bit values in KVALUES table
+        let q4b_0 = vqtbl1q_s8(values, vandq_u8(q4bits_0, m4b));
+        let q4b_1 = vqtbl1q_s8(values, vshrq_n_u8(q4bits_0, 4));
+        let q4b_2 = vqtbl1q_s8(values, vandq_u8(q4bits_1, m4b));
+        let q4b_3 = vqtbl1q_s8(values, vshrq_n_u8(q4bits_1, 4));
+
+        // Dot products
+        let prod_0 =
+            vdotq_s32(vdotq_s32(vdupq_n_s32(0), q4b_0, q8b_0), q4b_1, q8b_1);
+        let prod_1 =
+            vdotq_s32(vdotq_s32(vdupq_n_s32(0), q4b_2, q8b_2), q4b_3, q8b_3);
+
+        sumf += fp16_to_fp32(x[ib].d)
+            * fp16_to_fp32(y[ib].d)
+            * vaddvq_s32(prod_0) as f32;
+        sumf += fp16_to_fp32(x[ib + 1].d)
+            * fp16_to_fp32(y[ib + 1].d)
+            * vaddvq_s32(prod_1) as f32;
+
+        ib += 2;
+    }
+
+    // Handle remaining blocks
+    for i in ib..nb {
+        let d = fp16_to_fp32(x[i].d) * fp16_to_fp32(y[i].d);
+        let mut sumi = 0i32;
+
+        for j in 0..16 {
+            let v0 = KVALUES_IQ4NL_I8[(x[i].qs[j] & 0x0F) as usize] as i32;
+            let v1 = KVALUES_IQ4NL_I8[(x[i].qs[j] >> 4) as usize] as i32;
+            sumi += v0 * y[i].qs[j] as i32;
+            sumi += v1 * y[i].qs[j + 16] as i32;
+        }
+
+        sumf += d * sumi as f32;
+    }
+
+    sumf
+}
+
+#[cfg(target_arch = "aarch64")]
+pub fn vec_dot_iq4_nl_q8_0(x: &[BlockIQ4NL], y: &[BlockQ8_0]) -> f32 {
+    unsafe { vec_dot_iq4_nl_q8_0_neon(x, y) }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+pub fn vec_dot_iq4_nl_q8_0(x: &[BlockIQ4NL], y: &[BlockQ8_0]) -> f32 {
+    let nb = x.len();
+    let mut sum = 0.0f32;
+    for i in 0..nb {
+        let block_x = &x[i];
+        let block_y = &y[i];
+        let dx = fp16_to_fp32(block_x.d);
+        let dy = fp16_to_fp32(block_y.d);
+        let scale = dx * dy;
+
+        for j in 0..16 {
+            let v0 = KVALUES_IQ4NL_I8[(block_x.qs[j] & 0xF) as usize] as i32;
+            let v1 = KVALUES_IQ4NL_I8[(block_x.qs[j] >> 4) as usize] as i32;
+            sum += scale * v0 as f32 * block_y.qs[j] as f32;
+            sum += scale * v1 as f32 * block_y.qs[j + 16] as f32;
+        }
+    }
+    sum
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

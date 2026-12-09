@@ -117,6 +117,17 @@ pub struct BlockQ8_K {
     pub bsums: [i16; 16], // Block sums
 }
 
+// IQ4_NL block: 32 values, 1 scale, 16 bytes quantized
+// Uses non-linear quantization with KVALUES lookup table
+// Total: 2 + 16 = 18 bytes per 32 values (same size as Q4_0)
+pub const QK4_NL: usize = 32;
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct BlockIQ4NL {
+    pub d: u16,       // FP16 scale
+    pub qs: [u8; 16], // 4-bit quantized values (2 per byte), uses KVALUES lookup
+}
+
 // IQ4_XS super-block: 256 values in 136 bytes
 // Uses non-linear quantization with grid lookup
 #[repr(C)]
@@ -183,6 +194,66 @@ pub struct BlockQ8_Kx4 {
     pub d: [f32; 4],      // 4 scales (16 bytes)
     pub qs: [i8; 1024],   // 4 blocks * 256 elements (1024 bytes)
     pub bsums: [i16; 64], // 4 blocks * 16 sums (128 bytes)
+}
+
+/// Repacked Q8_0: 4 blocks interleaved (for interleaved GEMM)
+/// Size: 8 + 128 = 136 bytes (4 * 34)
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct BlockQ8_0x4 {
+    pub d: [u16; 4],   // 4 scales (8 bytes)
+    pub qs: [i8; 128], // 4 blocks * 32 elements (128 bytes)
+}
+
+/// Repacked IQ4_XS: 8 blocks interleaved
+/// Size: 16 + 16 + 32 + 1024 = 1088 bytes (8 * 136)
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct BlockIQ4XSx8 {
+    pub d: [u16; 8],        // 8 scales (16 bytes)
+    pub scales_h: [u16; 8], // High bits (16 bytes)
+    pub scales_l: [u8; 32], // Low bits (32 bytes)
+    pub qs: [u8; 1024],     // 8 blocks * 128 bytes (1024 bytes)
+}
+
+/// Repacked IQ4_NL: 8 blocks interleaved
+/// Size: 16 + 128 = 144 bytes (8 * 18)
+/// QK4_NL = 32 elements per block, 4 bits each = 16 bytes qs
+/// Interleaved: qs[QK4_NL * 4] = 128 bytes for 8 blocks
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct BlockIQ4NLx8 {
+    pub d: [u16; 8],   // 8 scales (16 bytes)
+    pub qs: [u8; 128], // 8 blocks * 16 bytes (128 bytes)
+}
+
+/// Repacked IQ4_NL: 4 blocks interleaved
+/// Size: 8 + 64 = 72 bytes (4 * 18)
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct BlockIQ4NLx4 {
+    pub d: [u16; 4],  // 4 scales (8 bytes)
+    pub qs: [u8; 64], // 4 blocks * 16 bytes (64 bytes)
+}
+
+/// Repacked Q1_0: 4 blocks interleaved
+/// Size: 8 + 64 = 72 bytes (4 * 18)
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct BlockQ1_0x4 {
+    pub d: [u16; 4],  // 4 scales (8 bytes)
+    pub qs: [u8; 64], // 4 blocks * 16 bytes (64 bytes)
+}
+
+/// Repacked Q2_K: 8 blocks interleaved
+/// Size: 16 + 16 + 96 + 1024 = 1152 bytes (8 * 144)
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct BlockQ2_Kx8 {
+    pub d: [u16; 8],      // 8 scales (16 bytes)
+    pub dmin: [u16; 8],   // 8 min scales (16 bytes)
+    pub scales: [u8; 96], // Packed scales (96 bytes)
+    pub qs: [u8; 1024],   // Quantized values (1024 bytes)
 }
 
 // Quantization type (ggml_type values)

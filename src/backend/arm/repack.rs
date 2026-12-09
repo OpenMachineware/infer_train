@@ -7,8 +7,10 @@
 // Benefit: GEMM reads 8 columns of weights at once, computes 8 columns of output, 8x weight reuse
 
 use crate::types::{
-    BlockQ4_K, BlockQ4_Kx8, BlockQ5_K, BlockQ5_Kx8, BlockQ6_K, BlockQ6_Kx8,
-    BlockQ8_K, BlockQ8_Kx4, QK_K,
+    BlockIQ4NL, BlockIQ4NLx4, BlockIQ4NLx8, BlockIQ4XS, BlockIQ4XSx8,
+    BlockQ4_0, BlockQ4_0x4, BlockQ4_K, BlockQ4_Kx8, BlockQ5_K, BlockQ5_Kx8,
+    BlockQ6_K, BlockQ6_Kx8, BlockQ8_0, BlockQ8_0x4, BlockQ8_K, BlockQ8_Kx4,
+    QK_K, QK4_NL,
 };
 
 /// Convert 8 BlockQ5_K to 1 BlockQ5_Kx8
@@ -532,6 +534,480 @@ pub fn repack_weight_q6_k(
                 input_blocks[i] = weight[row_idx * nb + k_block];
             }
             result.push(repack_q6_k_to_x8(&input_blocks));
+        }
+    }
+
+    result
+}
+
+// ============================================================================
+// Q4_0 Interleaved Format (32 elements per block, 4-bit quantization)
+// ============================================================================
+
+/// Convert 4 BlockQ4_0 to 1 BlockQ4_0x4
+///
+/// Q4_0 uses 32 elements per block with 4-bit quantization.
+/// BlockQ4_0x4 interleaves 4 blocks for SIMD efficiency.
+///
+/// Following llama.cpp's make_block_q4_0x4 layout:
+/// - src_id = i % 4 (which source block)
+/// - src_offset = (i / 4) * blck_size_interleave
+/// - dst_offset = i * blck_size_interleave
+/// - XOR with 0x88888888 per 4 bytes to convert unsigned to signed
+#[inline]
+pub fn repack_q4_0_to_x4(input: &[BlockQ4_0; 4]) -> BlockQ4_0x4 {
+    let mut out = BlockQ4_0x4 { d: [0u16; 4], qs: [0u8; 64] };
+
+    // Copy scales
+    for i in 0..4 {
+        out.d[i] = input[i].d;
+    }
+
+    // Interleave qs data following llama.cpp layout
+    // blck_size_interleave = 4
+    // end = QK4_0 * 2 / blck_size_interleave = 32 * 2 / 4 = 16
+    const BLCK_SIZE_INTERLEAVE: usize = 4;
+    const QK4: usize = 32;
+    const END: usize = QK4 * 2 / BLCK_SIZE_INTERLEAVE; // 16
+
+    const XOR_MASK: u32 = 0x88888888;
+
+    for i in 0..END {
+        let src_id = i % 4;
+        let src_offset = (i / 4) * BLCK_SIZE_INTERLEAVE;
+        let dst_offset = i * BLCK_SIZE_INTERLEAVE;
+
+        // Read 4 bytes from source
+        let mut elems: u32 = 0;
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                input[src_id].qs.as_ptr().add(src_offset),
+                &mut elems as *mut u32 as *mut u8,
+                4,
+            );
+        }
+
+        // Apply XOR mask to convert unsigned to signed
+        elems ^= XOR_MASK;
+
+        // Write to destination
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                &elems as *const u32 as *const u8,
+                out.qs.as_mut_ptr().add(dst_offset),
+                4,
+            );
+        }
+    }
+
+    out
+}
+
+/// Convert weight matrix to interleaved format (Q4_0)
+///
+/// Parameters:
+/// - weight: Original weight data, each row contains several BlockQ4_0
+/// - out_features: Output feature count (rows)
+/// - in_features: Input feature count (columns)
+///
+/// Returns:
+/// - Interleaved weight data
+///
+/// Note: out_features must be a multiple of 4
+pub fn repack_weight_q4_0(
+    weight: &[BlockQ4_0],
+    out_features: usize,
+    in_features: usize,
+) -> Vec<BlockQ4_0x4> {
+    const QK4: usize = 32;
+    let nb = in_features / QK4;
+    assert!(out_features % 4 == 0, "out_features must be multiple of 4");
+    assert!(nb > 0, "in_features must be multiple of 32");
+
+    let n_interleaved = out_features / 4;
+    let mut result = Vec::with_capacity(n_interleaved * nb);
+
+    for row_group in 0..n_interleaved {
+        let row_start = row_group * 4;
+
+        for k_block in 0..nb {
+            let mut input_blocks: [BlockQ4_0; 4] = [
+                BlockQ4_0 { d: 0, qs: [0; 16] },
+                BlockQ4_0 { d: 0, qs: [0; 16] },
+                BlockQ4_0 { d: 0, qs: [0; 16] },
+                BlockQ4_0 { d: 0, qs: [0; 16] },
+            ];
+            for i in 0..4 {
+                let row_idx = row_start + i;
+                input_blocks[i] = weight[row_idx * nb + k_block];
+            }
+            result.push(repack_q4_0_to_x4(&input_blocks));
+        }
+    }
+
+    result
+}
+
+// ============================================================================
+// Q8_0 Interleaved Format (32 elements per block, 8-bit quantization)
+// ============================================================================
+
+/// Convert 4 BlockQ8_0 to 1 BlockQ8_0x4
+///
+/// Q8_0 uses 32 elements per block with 8-bit quantization.
+/// BlockQ8_0x4 interleaves 4 blocks for SIMD efficiency.
+///
+/// Following llama.cpp's ggml_quantize_mat_q8_0_4x4_generic layout:
+/// qs[j] = srcv[src_id][src_offset]
+/// where:
+///   src_offset = (j / (4 * blck_size_interleave)) * blck_size_interleave + (j % blck_size_interleave)
+///   src_id = (j % (4 * blck_size_interleave)) / blck_size_interleave
+/// with blck_size_interleave = 4
+#[inline]
+pub fn repack_q8_0_to_x4(input: &[BlockQ8_0; 4]) -> BlockQ8_0x4 {
+    let mut out = BlockQ8_0x4 { d: [0u16; 4], qs: [0i8; 128] };
+
+    // Copy scales
+    for i in 0..4 {
+        out.d[i] = input[i].d;
+    }
+
+    // Interleave qs data following llama.cpp layout
+    // blck_size_interleave = 4
+    const BLCK_SIZE_INTERLEAVE: usize = 4;
+    const QK8: usize = 32;
+    const GROUP_SIZE: usize = 4 * BLCK_SIZE_INTERLEAVE; // 16
+
+    for j in 0..(QK8 * 4) {
+        let src_offset = (j / GROUP_SIZE) * BLCK_SIZE_INTERLEAVE
+            + (j % BLCK_SIZE_INTERLEAVE);
+        let src_id = (j % GROUP_SIZE) / BLCK_SIZE_INTERLEAVE;
+        out.qs[j] = input[src_id].qs[src_offset];
+    }
+
+    out
+}
+
+/// Convert input matrix to interleaved format (Q8_0)
+///
+/// Parameters:
+/// - input: Original input data, each row contains several BlockQ8_0
+/// - n_tokens: Token count (rows)
+/// - in_features: Input feature count (columns)
+///
+/// Returns:
+/// - Interleaved input data
+///
+/// Note: n_tokens must be a multiple of 4
+pub fn repack_input_q8_0(
+    input: &[BlockQ8_0],
+    n_tokens: usize,
+    in_features: usize,
+) -> Vec<BlockQ8_0x4> {
+    const QK8: usize = 32;
+    let nb = in_features / QK8;
+    assert!(n_tokens % 4 == 0, "n_tokens must be multiple of 4");
+    assert!(nb > 0, "in_features must be multiple of 32");
+
+    let n_interleaved = n_tokens / 4;
+    let mut result = Vec::with_capacity(n_interleaved * nb);
+
+    for row_group in 0..n_interleaved {
+        let row_start = row_group * 4;
+
+        for k_block in 0..nb {
+            let mut input_blocks: [BlockQ8_0; 4] = [
+                BlockQ8_0 { d: 0, qs: [0; 32] },
+                BlockQ8_0 { d: 0, qs: [0; 32] },
+                BlockQ8_0 { d: 0, qs: [0; 32] },
+                BlockQ8_0 { d: 0, qs: [0; 32] },
+            ];
+            for i in 0..4 {
+                let row_idx = row_start + i;
+                input_blocks[i] = input[row_idx * nb + k_block];
+            }
+            result.push(repack_q8_0_to_x4(&input_blocks));
+        }
+    }
+
+    result
+}
+
+// ============================================================================
+// IQ4_XS Interleaved Format (256 elements per block, 4-bit nonlinear quantization)
+// ============================================================================
+
+/// Convert 8 BlockIQ4XS to 1 BlockIQ4XSx8
+///
+/// IQ4_XS uses 256 elements per block with 4-bit nonlinear quantization.
+/// BlockIQ4XSx8 interleaves 8 blocks for SIMD efficiency.
+#[inline]
+pub fn repack_iq4_xs_to_x8(input: &[BlockIQ4XS; 8]) -> BlockIQ4XSx8 {
+    let mut out = BlockIQ4XSx8 {
+        d: [0u16; 8],
+        scales_h: [0u16; 8],
+        scales_l: [0u8; 32],
+        qs: [0u8; 1024],
+    };
+
+    // Copy d and scales_h
+    for i in 0..8 {
+        out.d[i] = input[i].d;
+        out.scales_h[i] = input[i].scales_h;
+    }
+
+    // Interleave scales_l (4 bytes per block, 8 blocks -> 32 bytes)
+    // scales_l layout: scales_l[block_idx * 4 + subblock]
+    for i in 0..4 {
+        for j in 0..8 {
+            out.scales_l[j * 4 + i] = input[j].scales_l[i];
+        }
+    }
+
+    // Interleave qs (128 bytes per block, 8 blocks -> 1024 bytes)
+    // Layout expected by GEMM: qs[col * 128 + subblock * 32 + chunk * 4 + i]
+    // where col=0..7, subblock=0..3, chunk=0..7, i=0..3
+    const QK_XS: usize = 256;
+    const BYTES_PER_BLOCK: usize = QK_XS / 2; // 128 bytes
+
+    for col in 0..8 {
+        for subblock in 0..4 {
+            for chunk in 0..8 {
+                for i in 0..4 {
+                    // Source: block col, subblock subblock, position chunk*4+i
+                    // In BlockIQ4XS, each subblock has 32 bytes, interleaved by chunk of 4
+                    let src_offset = subblock * 32 + chunk * 4 + i;
+                    // Destination: col * 128 + subblock * 32 + chunk * 4 + i
+                    let dst_offset =
+                        col * BYTES_PER_BLOCK + subblock * 32 + chunk * 4 + i;
+                    out.qs[dst_offset] = input[col].qs[src_offset];
+                }
+            }
+        }
+    }
+
+    out
+}
+
+/// Convert weight matrix to interleaved format (IQ4_XS)
+///
+/// Parameters:
+/// - weight: Original weight data, each row contains several BlockIQ4XS
+/// - out_features: Output feature count (rows)
+/// - in_features: Input feature count (columns)
+///
+/// Returns:
+/// - Interleaved weight data
+///
+/// Note: out_features must be a multiple of 8
+pub fn repack_weight_iq4_xs(
+    weight: &[BlockIQ4XS],
+    out_features: usize,
+    in_features: usize,
+) -> Vec<BlockIQ4XSx8> {
+    let nb = in_features / QK_K;
+    assert!(out_features % 8 == 0, "out_features must be multiple of 8");
+    assert!(nb > 0, "in_features must be multiple of QK_K");
+
+    let n_interleaved = out_features / 8;
+    let mut result = Vec::with_capacity(n_interleaved * nb);
+
+    for row_group in 0..n_interleaved {
+        let row_start = row_group * 8;
+
+        for k_block in 0..nb {
+            let mut input_blocks: [BlockIQ4XS; 8] =
+                unsafe { std::mem::zeroed() };
+            for i in 0..8 {
+                let row_idx = row_start + i;
+                input_blocks[i] = weight[row_idx * nb + k_block];
+            }
+            result.push(repack_iq4_xs_to_x8(&input_blocks));
+        }
+    }
+
+    result
+}
+
+// ============================================================================
+// IQ4_NL Interleaved Format (32 elements per block, 4-bit nonlinear quantization)
+// ============================================================================
+
+/// Convert 4 BlockIQ4NL to 1 BlockIQ4NLx4
+///
+/// IQ4_NL uses 32 elements per block with 4-bit nonlinear quantization.
+/// Layout follows llama.cpp's block_iq4_nlx4:
+/// qs[k * ncols_interleaved * blocklen + j * blocklen + i]
+/// where:
+///   ncols_interleaved = 4
+///   blocklen = 4
+///
+/// Unlike Q4_0, no XOR mask is applied - values are used directly with KVALUES lookup.
+#[inline]
+pub fn repack_iq4_nl_to_x4(input: &[BlockIQ4NL; 4]) -> BlockIQ4NLx4 {
+    let mut out = BlockIQ4NLx4 { d: [0u16; 4], qs: [0u8; 64] };
+
+    // Copy scales
+    for i in 0..4 {
+        out.d[i] = input[i].d;
+    }
+
+    // Interleave qs - same layout as Q4_0 but without XOR mask
+    // qs layout: k * 16 + j * 4 + i (ncols_interleaved=4, blocklen=4)
+    // where k in 0..4 (for 32/8=4 iterations), j in 0..4, i in 0..4
+    const BLCK_SIZE_INTERLEAVE: usize = 4;
+    const QK4: usize = 32;
+    const END: usize = QK4 * 2 / BLCK_SIZE_INTERLEAVE; // 16
+
+    for i in 0..END {
+        let src_id = i % 4;
+        let src_offset = (i / 4) * BLCK_SIZE_INTERLEAVE;
+        let dst_offset = i * BLCK_SIZE_INTERLEAVE;
+
+        // Copy 4 bytes from source (no XOR mask for IQ4_NL)
+        out.qs[dst_offset..dst_offset + BLCK_SIZE_INTERLEAVE].copy_from_slice(
+            &input[src_id].qs[src_offset..src_offset + BLCK_SIZE_INTERLEAVE],
+        );
+    }
+
+    out
+}
+
+/// Convert weight matrix to interleaved format (IQ4_NL)
+///
+/// Parameters:
+/// - weight: Original weight data, each row contains several BlockIQ4NL
+/// - out_features: Output feature count (rows)
+/// - in_features: Input feature count (columns)
+///
+/// Returns:
+/// - Interleaved weight data
+///
+/// Note: out_features must be a multiple of 4
+pub fn repack_weight_iq4_nl(
+    weight: &[BlockIQ4NL],
+    out_features: usize,
+    in_features: usize,
+) -> Vec<BlockIQ4NLx4> {
+    let nb = in_features / QK4_NL;
+    assert!(out_features % 4 == 0, "out_features must be multiple of 4");
+    assert!(nb > 0, "in_features must be multiple of 32");
+
+    let n_interleaved = out_features / 4;
+    let mut result = Vec::with_capacity(n_interleaved * nb);
+
+    for row_group in 0..n_interleaved {
+        let row_start = row_group * 4;
+
+        for k_block in 0..nb {
+            let mut input_blocks: [BlockIQ4NL; 4] = [
+                BlockIQ4NL { d: 0, qs: [0; 16] },
+                BlockIQ4NL { d: 0, qs: [0; 16] },
+                BlockIQ4NL { d: 0, qs: [0; 16] },
+                BlockIQ4NL { d: 0, qs: [0; 16] },
+            ];
+            for i in 0..4 {
+                let row_idx = row_start + i;
+                input_blocks[i] = weight[row_idx * nb + k_block];
+            }
+            result.push(repack_iq4_nl_to_x4(&input_blocks));
+        }
+    }
+
+    result
+}
+
+/// Convert 8 BlockIQ4NL to 1 BlockIQ4NLx8
+///
+/// IQ4_NL uses 32 elements per block with 4-bit nonlinear quantization.
+/// Layout follows llama.cpp's block_iq4_nlx8:
+/// qs[k * ncols_interleaved * blocklen + j * blocklen + i]
+/// where:
+///   ncols_interleaved = 8
+///   blocklen = 8
+///
+/// Unlike Q4_0, no XOR mask is applied - values are used directly with KVALUES lookup.
+#[inline]
+pub fn repack_iq4_nl_to_x8(input: &[BlockIQ4NL; 8]) -> BlockIQ4NLx8 {
+    let mut out = BlockIQ4NLx8 { d: [0u16; 8], qs: [0u8; 128] };
+
+    // Copy scales
+    for i in 0..8 {
+        out.d[i] = input[i].d;
+    }
+
+    // Interleave qs - following llama.cpp layout:
+    // qs[k * ncols_interleaved * blocklen + j * blocklen + i]
+    // where ncols_interleaved = 8, blocklen = 8, k in 0..2
+    // This simplifies to: qs[j * 8 + i] for the first half, then qs[64 + j * 8 + i] for second half
+    // But actual layout is more like:
+    // For k in 0..2, for j in 0..8, for i in 0..8:
+    //   dst[k * 64 + j * 8 + i] = src[j][k * 8 + i]
+
+    const QK4: usize = 32;
+    const BLCK_SIZE: usize = 8;
+
+    // Each block has 16 bytes = 128 bits of qs
+    // We need to interleave 8 blocks
+    // Layout: for each chunk of 8 positions, put 1 byte from each of 8 blocks
+    // Then move to next chunk
+
+    for k in 0..(QK4 / BLCK_SIZE) {
+        // 0..4 iterations
+        for j in 0..8 {
+            for i in 0..BLCK_SIZE {
+                let src_offset = k * BLCK_SIZE + i;
+                let dst_offset = k * 8 * BLCK_SIZE + j * BLCK_SIZE + i;
+                out.qs[dst_offset] = input[j].qs[src_offset];
+            }
+        }
+    }
+
+    out
+}
+
+/// Convert weight matrix to interleaved format (IQ4_NL) for 8x8 GEMM
+///
+/// Parameters:
+/// - weight: Original weight data, each row contains several BlockIQ4NL
+/// - out_features: Output feature count (rows)
+/// - in_features: Input feature count (columns)
+///
+/// Returns:
+/// - Interleaved weight data
+///
+/// Note: out_features must be a multiple of 8
+pub fn repack_weight_iq4_nl_x8(
+    weight: &[BlockIQ4NL],
+    out_features: usize,
+    in_features: usize,
+) -> Vec<BlockIQ4NLx8> {
+    let nb = in_features / QK4_NL;
+    assert!(out_features % 8 == 0, "out_features must be multiple of 8");
+    assert!(nb > 0, "in_features must be multiple of 32");
+
+    let n_interleaved = out_features / 8;
+    let mut result = Vec::with_capacity(n_interleaved * nb);
+
+    for row_group in 0..n_interleaved {
+        let row_start = row_group * 8;
+
+        for k_block in 0..nb {
+            let mut input_blocks: [BlockIQ4NL; 8] = [
+                BlockIQ4NL { d: 0, qs: [0; 16] },
+                BlockIQ4NL { d: 0, qs: [0; 16] },
+                BlockIQ4NL { d: 0, qs: [0; 16] },
+                BlockIQ4NL { d: 0, qs: [0; 16] },
+                BlockIQ4NL { d: 0, qs: [0; 16] },
+                BlockIQ4NL { d: 0, qs: [0; 16] },
+                BlockIQ4NL { d: 0, qs: [0; 16] },
+                BlockIQ4NL { d: 0, qs: [0; 16] },
+            ];
+            for i in 0..8 {
+                let row_idx = row_start + i;
+                input_blocks[i] = weight[row_idx * nb + k_block];
+            }
+            result.push(repack_iq4_nl_to_x8(&input_blocks));
         }
     }
 

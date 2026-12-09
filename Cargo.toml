@@ -126,6 +126,34 @@ name = "test_interleaved_gemm"
 path = "tests/test_interleaved_gemm.rs"
 
 [[bin]]
+name = "test_all_interleaved_gemm"
+path = "tests/test_all_interleaved_gemm.rs"
+
+[[bin]]
+name = "debug_iq4_xs"
+path = "tests/debug_iq4_xs.rs"
+
+[[bin]]
+name = "debug_iq4_xs2"
+path = "tests/debug_iq4_xs2.rs"
+
+[[bin]]
+name = "debug_iq4_xs3"
+path = "tests/debug_iq4_xs3.rs"
+
+[[bin]]
+name = "debug_iq4_xs4"
+path = "tests/debug_iq4_xs4.rs"
+
+[[bin]]
+name = "debug_iq4_xs5"
+path = "tests/debug_iq4_xs5.rs"
+
+[[bin]]
+name = "debug_iq4_xs6"
+path = "tests/debug_iq4_xs6.rs"
+
+[[bin]]
 name = "check_weights"
 path = "tests/check_weights.rs"
 
@@ -191,6 +219,18 @@ path = "tools/iq4xs_test.rs"
 [[bin]]
 name = "gemm_compare"
 path = "tools/gemm_compare.rs"
+
+[[bin]]
+name = "gemm_kernel_compare"
+path = "tools/gemm_kernel_compare.rs"
+
+[[bin]]
+name = "gemm_multi_compare"
+path = "tools/gemm_multi_compare.rs"
+
+[[bin]]
+name = "gemm_prefill_sim"
+path = "tools/gemm_prefill_sim.rs"
 
 [[bin]]
 name = "gemm_schedule_compare"
@@ -344,6 +384,10 @@ name = "layer_timing"
 path = "tools/layer_timing.rs"
 
 [[bin]]
+name = "print_config"
+path = "tools/print_config.rs"
+
+[[bin]]
 name = "layer_detail"
 path = "tools/layer_detail.rs"
 
@@ -374,3 +418,34 @@ path = "tools/prefill_breakdown.rs"
 [[bin]]
 name = "prefill_perf_compare"
 path = "tools/prefill_perf_compare.rs"
+
+[[bin]]
+name = "simulated_prefill"
+path = "tools/simulated_prefill.rs"
+[[bin]]
+name = "debug_q5k"
+path = "tests/debug_q5k.rs"
+[[bin]]
+name = "debug_decode"
+path = "tests/debug_decode.rs"
+[[bin]]
+name = "debug_layout"
+path = "tests/debug_layout.rs"
+[[bin]]
+name = "debug_single_block"
+path = "tests/debug_single_block.rs"
+[[bin]]
+name = "debug_q5k_detailed"
+path = "tests/debug_q5k_detailed.rs"
+[[bin]]
+name = "debug_qh_layout"
+path = "tests/debug_qh_layout.rs"
+[[bin]]
+name = "debug_qs_layout"
+path = "tests/debug_qs_layout.rs"
+[[bin]]
+name = "compare_dequant"
+path = "tests/compare_dequant.rs"
+[[bin]]
+name = "debug_iq4_nl"
+path = "tests/debug_iq4_nl.rs"

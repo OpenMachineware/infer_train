@@ -76,6 +76,7 @@ impl FfnGraph {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::thread_pool::GraphOp;
 
     #[test]
     fn test_graph_executor() {
@@ -93,11 +94,13 @@ mod tests {
             _tid: usize,
             data_ptr: *const u8,
         ) {
-            let data = data_ptr as *mut f32;
-            for i in 0..1000 {
-                *data.add(i) += 1.0;
+            unsafe {
+                let data = data_ptr as *mut f32;
+                for i in 0..1000 {
+                    *data.add(i) += 1.0;
+                }
+                TOTAL_PROCESSED.fetch_add(1, Ordering::Relaxed);
             }
-            TOTAL_PROCESSED.fetch_add(1, Ordering::Relaxed);
         }
 
         TOTAL_PROCESSED.store(0, Ordering::Relaxed);

@@ -17,6 +17,15 @@ use crate::inference::{
 };
 use crate::types::*;
 
+/// Repacked weight formats for interleaved GEMM
+#[cfg(target_arch = "aarch64")]
+#[derive(Clone)]
+enum RepackedWeight {
+    Q4_K(Vec<BlockQ4_Kx8>),
+    Q5_K(Vec<BlockQ5_Kx8>),
+    Q6_K(Vec<BlockQ6_Kx8>),
+}
+
 // Timing macro for profiling (compile with --features profile)
 #[cfg(feature = "profile")]
 macro_rules! time_op {
@@ -202,6 +211,10 @@ pub struct ForwardExecutor {
     gate_q8k: Vec<BlockQ8_K>,
     /// Layer execution context for batch GEMV
     layer_exec: crate::inference::layer_graph::TwoPhaseLayerExec,
+    /// Cached repacked weights for interleaved GEMM (key: weight name)
+    #[cfg(target_arch = "aarch64")]
+    repacked_weights:
+        std::cell::RefCell<std::collections::HashMap<String, RepackedWeight>>,
 }
 
 impl ForwardExecutor {
@@ -356,6 +369,8 @@ impl ForwardExecutor {
             layer_exec: crate::inference::layer_graph::TwoPhaseLayerExec::new(
                 n_threads,
             ),
+            #[cfg(target_arch = "aarch64")]
+            repacked_weights: RefCell::new(std::collections::HashMap::new()),
         }
     }
 
@@ -2027,6 +2042,38 @@ impl ForwardExecutor {
             return Ok(());
         }
 
+        // Check if interleaved GEMM is applicable
+        // Requirements: n_tokens % 4 == 0 and all out_features % 8 == 0
+        // and all weight types are supported (Q4_K, Q5_K, Q6_K)
+        // Uses external parallelization (llama.cpp style) with column chunking
+        // NOTE: Temporarily disabled - interleaved path processes weights sequentially
+        // while standard path processes all GEMM ops in parallel
+        #[allow(unused_variables)]
+        let can_use_interleaved = false;
+
+        if can_use_interleaved {
+            // Check all weight types are supported for interleaved GEMM
+            let all_supported = weight_names.iter().all(|name| {
+                if let Some(tensor) = self.model.get_tensor_meta(name) {
+                    matches!(
+                        tensor.quant_type,
+                        QuantType::Q4_K | QuantType::Q5_K | QuantType::Q6_K
+                    )
+                } else {
+                    false
+                }
+            });
+
+            if all_supported {
+                return self.linear_gemm_batch_interleaved(
+                    in_features,
+                    n_tokens,
+                    weight_names,
+                    outputs,
+                );
+            }
+        }
+
         let nb = in_features / QK_K;
         let q8_k_input = &self.quant_buf_batch.q8_k;
 
@@ -2080,6 +2127,167 @@ impl ForwardExecutor {
         }
 
         Ok(())
+    }
+
+    /// Interleaved GEMM path for batch inference
+    /// Requires: n_tokens % 4 == 0, out_features % 8 == 0
+    #[cfg(target_arch = "aarch64")]
+    fn linear_gemm_batch_interleaved(
+        &self,
+        in_features: usize,
+        n_tokens: usize,
+        weight_names: &[&str],
+        outputs: &mut [&mut [f32]],
+    ) -> Result<(), String> {
+        use crate::backend::arm::interleaved_gemm::{
+            gemm_q4_k_x8_q8_k_x4, gemm_q5_k_x8_q8_k_x4, gemm_q6_k_8x4_q8_k_x4,
+        };
+        use crate::backend::arm::repack::{
+            repack_input_q8_k, repack_weight_q4_k, repack_weight_q5_k,
+            repack_weight_q6_k,
+        };
+        use crate::types::{BlockQ4_K, BlockQ5_K, BlockQ6_K};
+
+        let nb = in_features / QK_K;
+        let q8_k_input = &self.quant_buf_batch.q8_k;
+
+        // Repack input to interleaved format (4 tokens per group)
+        let input_interleaved =
+            repack_input_q8_k(q8_k_input, n_tokens, in_features);
+
+        // Process each weight
+        for (i, weight_name) in weight_names.iter().enumerate() {
+            let tensor = self
+                .model
+                .get_tensor_meta(weight_name)
+                .ok_or(format!("Weight '{}' not found", weight_name))?;
+
+            let out_features = outputs[i].len() / n_tokens;
+            let quant_type = tensor.quant_type;
+
+            // Get or create repacked weight from cache
+            let key =
+                format!("{}:{}:{}", weight_name, out_features, in_features);
+            {
+                let mut cache = self.repacked_weights.borrow_mut();
+                if !cache.contains_key(&key) {
+                    let weight_data =
+                        self.model.get_tensor(weight_name).ok_or(format!(
+                            "Weight data '{}' not found",
+                            weight_name
+                        ))?;
+
+                    let repacked = match quant_type {
+                        QuantType::Q4_K => {
+                            let weights: &[BlockQ4_K] = unsafe {
+                                std::slice::from_raw_parts(
+                                    weight_data.as_ptr() as *const BlockQ4_K,
+                                    out_features * nb,
+                                )
+                            };
+                            RepackedWeight::Q4_K(repack_weight_q4_k(
+                                weights,
+                                out_features,
+                                in_features,
+                            ))
+                        }
+                        QuantType::Q5_K => {
+                            let weights: &[BlockQ5_K] = unsafe {
+                                std::slice::from_raw_parts(
+                                    weight_data.as_ptr() as *const BlockQ5_K,
+                                    out_features * nb,
+                                )
+                            };
+                            RepackedWeight::Q5_K(repack_weight_q5_k(
+                                weights,
+                                out_features,
+                                in_features,
+                            ))
+                        }
+                        QuantType::Q6_K => {
+                            let weights: &[BlockQ6_K] = unsafe {
+                                std::slice::from_raw_parts(
+                                    weight_data.as_ptr() as *const BlockQ6_K,
+                                    out_features * nb,
+                                )
+                            };
+                            RepackedWeight::Q6_K(repack_weight_q6_k(
+                                weights,
+                                out_features,
+                                in_features,
+                            ))
+                        }
+                        _ => {
+                            return Err(format!(
+                                "Unsupported quant type {:?} for interleaved GEMM",
+                                quant_type
+                            ));
+                        }
+                    };
+                    cache.insert(key.clone(), repacked);
+                }
+            }
+
+            // Get cached repacked weight
+            let cache = self.repacked_weights.borrow();
+            let repacked = cache.get(&key).unwrap();
+
+            match (quant_type, repacked) {
+                (QuantType::Q4_K, RepackedWeight::Q4_K(weights)) => unsafe {
+                    gemm_q4_k_x8_q8_k_x4(
+                        weights,
+                        &input_interleaved,
+                        outputs[i],
+                        out_features,
+                        in_features,
+                        n_tokens,
+                        self.n_threads_batch,
+                    );
+                },
+                (QuantType::Q5_K, RepackedWeight::Q5_K(weights)) => unsafe {
+                    gemm_q5_k_x8_q8_k_x4(
+                        weights,
+                        &input_interleaved,
+                        outputs[i],
+                        out_features,
+                        in_features,
+                        n_tokens,
+                        self.n_threads_batch,
+                    );
+                },
+                (QuantType::Q6_K, RepackedWeight::Q6_K(weights)) => unsafe {
+                    gemm_q6_k_8x4_q8_k_x4(
+                        weights,
+                        &input_interleaved,
+                        outputs[i],
+                        out_features,
+                        in_features,
+                        n_tokens,
+                        self.n_threads_batch,
+                    );
+                },
+                _ => {
+                    return Err(format!(
+                        "Quant type mismatch for weight '{}'",
+                        weight_name
+                    ));
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(target_arch = "aarch64"))]
+    fn linear_gemm_batch_interleaved(
+        &self,
+        _in_features: usize,
+        _n_tokens: usize,
+        _weight_names: &[&str],
+        _outputs: &mut [&mut [f32]],
+    ) -> Result<(), String> {
+        unreachable!("Interleaved GEMM only available on aarch64")
     }
 
     /// Batch linear with F32 input
