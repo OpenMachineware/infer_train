@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0-or-later
 // Copyright 2026 Jia Liu
 
-// GEMM architecture matching llama.cpp:
+// GEMM architecture:
 // - Single-threaded kernel that processes a range of rows/columns
 // - External scheduler with work-stealing for parallelism
-// - Dynamic chunk size: start from 256, step down to 16 if needed
+// - Dynamic chunk size: start from 16, adapt for thread count
 
 use crate::types::{
     BlockIQ4XS, BlockQ4_0, BlockQ4_K, BlockQ5_K, BlockQ6_K, BlockQ8_0,
@@ -29,8 +29,8 @@ const BLK_1: usize = 16;
 const TILED_MICRO: usize = 16;
 const QK4_0: usize = 32;
 
-/// Compute chunk parameters matching llama.cpp's logic:
-/// - Start with chunk_size = 256
+/// Compute chunk parameters for work-stealing scheduler:
+/// - Start with chunk_size = 16 (MICRO)
 /// - Step down if too few chunks to saturate cores
 /// - Ensure n_chunks >= n_threads * 4
 #[inline]
@@ -39,20 +39,22 @@ fn compute_chunk_params(
     nr1: usize,
     n_threads: usize,
 ) -> (usize, usize, usize) {
-    let mut chunk_size = 256;
+    let mut chunk_size = MICRO;
     let mut nchunk0 = (nr0 + chunk_size - 1) / chunk_size;
     let mut nchunk1 = (nr1 + chunk_size - 1) / chunk_size;
 
-    // Step down chunk size if too few chunks, minimum is microtile size
-    while nchunk0 * nchunk1 < n_threads * 4 && chunk_size > MICRO {
-        chunk_size /= 2;
-        nchunk0 = (nr0 + chunk_size - 1) / chunk_size;
-        nchunk1 = (nr1 + chunk_size - 1) / chunk_size;
+    // If chunking is poor for number of threads, re-chunk by thread
+    if nchunk0 * nchunk1 < n_threads * 4 {
+        // Distribute work based on which dimension is larger
+        if nr0 > nr1 {
+            nchunk0 = n_threads;
+            nchunk1 = 1;
+        } else {
+            nchunk0 = 1;
+            nchunk1 = n_threads;
+        }
+        chunk_size = 0; // Not used when chunking by thread
     }
-
-    // Compute element range per chunk
-    let dr0 = (nr0 + nchunk0 - 1) / nchunk0;
-    let dr1 = (nr1 + nchunk1 - 1) / nchunk1;
 
     (nchunk0, nchunk1, chunk_size)
 }
@@ -97,10 +99,10 @@ unsafe fn gemm_q4_k_one_chunk(
     }
 }
 
-/// Batched GEMV for Q4_K following llama.cpp architecture:
+/// Batched GEMV for Q4_K:
 /// - Single-threaded kernel (gemm_q4_k_one_chunk)
 /// - External parallelism with work-stealing
-/// - Dynamic chunk size from 256 down to 16
+/// - Dynamic chunk size from 16 up to thread count
 pub fn mul_mat_q4_k(
     weight_data: &[u8],
     weight_stride: usize,
@@ -118,7 +120,7 @@ pub fn mul_mat_q4_k(
         nb * std::mem::size_of::<BlockQ4_K>()
     };
 
-    // Compute chunk parameters using llama.cpp's logic
+    // Compute chunk parameters for work-stealing
     let (nchunk0, nchunk1, chunk_size) =
         compute_chunk_params(out_features, n_tokens, n_threads);
     let n_chunks = nchunk0 * nchunk1;
@@ -194,6 +196,7 @@ pub fn mul_mat_q4_k(
 }
 
 /// Single-threaded Q5_K GEMM kernel
+/// Uses tmp array for better cache locality
 #[inline(always)]
 unsafe fn gemm_q5_k_one_chunk(
     weight_ptr: *const u8,
@@ -207,30 +210,41 @@ unsafe fn gemm_q5_k_one_chunk(
     ir1_start: usize,
     ir1_end: usize,
 ) {
+    // Stack-allocated tmp array for cache-friendly writes
+    let mut tmp: [f32; 16] = [0.0; 16];
+
     for iir1 in (ir1_start..ir1_end).step_by(MICRO) {
         let ir1_block_end = (iir1 + MICRO).min(ir1_end);
 
         for iir0 in (ir0_start..ir0_end).step_by(MICRO) {
             let ir0_block_end = (iir0 + MICRO).min(ir0_end);
+            let n_rows = ir0_block_end - iir0;
 
             for ir1 in iir1..ir1_block_end {
                 let input_slice =
                     std::slice::from_raw_parts(input_ptr.add(ir1 * nb), nb);
 
-                for ir0 in iir0..ir0_block_end {
+                // Compute into tmp array
+                for (idx, ir0) in (iir0..ir0_block_end).enumerate() {
                     let row_blocks: &[BlockQ5_K] = std::slice::from_raw_parts(
                         weight_ptr.add(ir0 * row_stride) as *const BlockQ5_K,
                         nb,
                     );
-                    let result = vec_dot_q5_k_q8_k(row_blocks, input_slice);
-                    *output_ptr.add(ir1 * out_features + ir0) = result;
+                    tmp[idx] = vec_dot_q5_k_q8_k(row_blocks, input_slice);
                 }
+
+                // Batch write to output
+                std::ptr::copy_nonoverlapping(
+                    tmp.as_ptr(),
+                    output_ptr.add(ir1 * out_features + iir0),
+                    n_rows,
+                );
             }
         }
     }
 }
 
-/// Batched GEMV for Q5_K following llama.cpp architecture
+/// Batched GEMV for Q5_K
 pub fn mul_mat_q5_k(
     weight_data: &[u8],
     weight_stride: usize,
@@ -385,7 +399,7 @@ unsafe fn gemm_q6_k_one_chunk(
     }
 }
 
-/// Batched GEMV for Q6_K following llama.cpp architecture
+/// Batched GEMV for Q6_K
 pub fn mul_mat_q6_k(
     weight_data: &[u8],
     weight_stride: usize,
@@ -513,7 +527,7 @@ unsafe fn gemm_iq4_xs_one_chunk(
     }
 }
 
-/// Batched GEMV for IQ4_XS following llama.cpp architecture
+/// Batched GEMV for IQ4_XS
 pub fn mul_mat_iq4_xs(
     weight_data: &[u8],
     weight_stride: usize,
@@ -637,7 +651,7 @@ unsafe fn gemm_q4_0_one_chunk(
     }
 }
 
-/// Batched GEMV for Q4_0 following llama.cpp architecture
+/// Batched GEMV for Q4_0
 pub fn mul_mat_q4_0(
     weight_data: &[u8],
     weight_stride: usize,
@@ -767,8 +781,7 @@ impl GemmOp {
             }
         };
 
-        // Use compute_chunk_params for optimal chunk sizing (llama.cpp style)
-        // chunk_size starts at 256 and dynamically adjusts
+        // Use compute_chunk_params for optimal chunk sizing
         let n_threads = 8;
         let (nchunk0, nchunk1, chunk_size) =
             compute_chunk_params(out_features, n_tokens, n_threads);
@@ -870,7 +883,7 @@ unsafe fn execute_gemm_chunk(op: &GemmOp, chunk_idx: usize, _tid: usize) {
             let ir0_end_block = (iir0 + BLK_0).min(ir0_end);
 
             // Inner loop: compute 16x16 block
-            // Loop order: tokens outer, rows inner - matches llama.cpp
+            // Loop order: tokens outer, rows inner
             // This allows weight prefetcher to work on consecutive rows
             for ir1 in iir1..ir1_end_block {
                 let input_slice = std::slice::from_raw_parts(
