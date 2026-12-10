@@ -11,6 +11,24 @@ use crate::types::{
 #[cfg(target_arch = "aarch64")]
 use std::arch::aarch64::*;
 
+/// Load 4 fp16 values and convert to float32x4_t using NEON fcvtl instruction
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn vld1q_f16_to_f32(ptr: *const u16) -> float32x4_t {
+    // Load 4 fp16 values (8 bytes) as uint8x8_t, then convert to float32x4_t
+    let data = vld1_u8(ptr as *const u8);
+    let f16_vec = vreinterpret_u16_u8(data);
+    // Use inline asm for fcvtl which converts 4xf16 to 4xf32
+    let result: float32x4_t;
+    std::arch::asm!(
+        "fcvtl {result:v}.4s, {f16:v}.4h",
+        f16 = in(vreg) f16_vec,
+        result = out(vreg) result,
+        options(nomem, preserves_flags)
+    );
+    result
+}
+
 /// Decode BlockQ5_Kx8 scales and mins (follows reference's decode_q_Kx8_6bit_scales)
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
@@ -3665,33 +3683,12 @@ unsafe fn gemm_q4_k_8x4_work_fn(task_idx: usize, _tid: usize, data: *const u8) {
         let q4 = &*weight_ptr.add(b);
         let q8 = &*input_ptr.add(b);
 
-        // Load scales and mins using fp16_to_fp32 (avoiding unstable f16 intrinsics)
-        let d_arr: [f32; 8] = [
-            fp16_to_fp32(q4.d[0]),
-            fp16_to_fp32(q4.d[1]),
-            fp16_to_fp32(q4.d[2]),
-            fp16_to_fp32(q4.d[3]),
-            fp16_to_fp32(q4.d[4]),
-            fp16_to_fp32(q4.d[5]),
-            fp16_to_fp32(q4.d[6]),
-            fp16_to_fp32(q4.d[7]),
-        ];
-        let dmin_arr: [f32; 8] = [
-            fp16_to_fp32(q4.dmin[0]),
-            fp16_to_fp32(q4.dmin[1]),
-            fp16_to_fp32(q4.dmin[2]),
-            fp16_to_fp32(q4.dmin[3]),
-            fp16_to_fp32(q4.dmin[4]),
-            fp16_to_fp32(q4.dmin[5]),
-            fp16_to_fp32(q4.dmin[6]),
-            fp16_to_fp32(q4.dmin[7]),
-        ];
-
-        let q4_d_0123 = vld1q_f32(d_arr.as_ptr());
-        let q4_d_4567 = vld1q_f32(d_arr.as_ptr().add(4));
+        // Load scales and mins using vectorized fp16->f32 conversion
+        let q4_d_0123 = vld1q_f16_to_f32(q4.d.as_ptr());
+        let q4_d_4567 = vld1q_f16_to_f32(q4.d.as_ptr().add(4));
         let q8_d_0123 = vld1q_f32(q8.d.as_ptr());
-        let q4_dmin_0123 = vld1q_f32(dmin_arr.as_ptr());
-        let q4_dmin_4567 = vld1q_f32(dmin_arr.as_ptr().add(4));
+        let q4_dmin_0123 = vld1q_f16_to_f32(q4.dmin.as_ptr());
+        let q4_dmin_4567 = vld1q_f16_to_f32(q4.dmin.as_ptr().add(4));
 
         // Precompute scale and min multipliers for each row (unrolled to use const lane)
         let sbd_scale_0123: [float32x4_t; Q8_BLOCKLEN] = [
@@ -4402,32 +4399,12 @@ unsafe fn gemm_q5_k_8x4_work_fn_chunked(
             let q5 = &*weight_ptr.add(b);
             let q8 = &*input_ptr.add(b);
 
-            let d_arr: [f32; 8] = [
-                fp16_to_fp32(q5.d[0]),
-                fp16_to_fp32(q5.d[1]),
-                fp16_to_fp32(q5.d[2]),
-                fp16_to_fp32(q5.d[3]),
-                fp16_to_fp32(q5.d[4]),
-                fp16_to_fp32(q5.d[5]),
-                fp16_to_fp32(q5.d[6]),
-                fp16_to_fp32(q5.d[7]),
-            ];
-            let dmin_arr: [f32; 8] = [
-                fp16_to_fp32(q5.dmin[0]),
-                fp16_to_fp32(q5.dmin[1]),
-                fp16_to_fp32(q5.dmin[2]),
-                fp16_to_fp32(q5.dmin[3]),
-                fp16_to_fp32(q5.dmin[4]),
-                fp16_to_fp32(q5.dmin[5]),
-                fp16_to_fp32(q5.dmin[6]),
-                fp16_to_fp32(q5.dmin[7]),
-            ];
-
-            let q5_d_0123 = vld1q_f32(d_arr.as_ptr());
-            let q5_d_4567 = vld1q_f32(d_arr.as_ptr().add(4));
+            // Load scales and mins using vectorized fp16->f32 conversion
+            let q5_d_0123 = vld1q_f16_to_f32(q5.d.as_ptr());
+            let q5_d_4567 = vld1q_f16_to_f32(q5.d.as_ptr().add(4));
             let q8_d_0123 = vld1q_f32(q8.d.as_ptr());
-            let q5_dmin_0123 = vld1q_f32(dmin_arr.as_ptr());
-            let q5_dmin_4567 = vld1q_f32(dmin_arr.as_ptr().add(4));
+            let q5_dmin_0123 = vld1q_f16_to_f32(q5.dmin.as_ptr());
+            let q5_dmin_4567 = vld1q_f16_to_f32(q5.dmin.as_ptr().add(4));
 
             let sbd_scale_0123: [float32x4_t; Q8_BLOCKLEN] = [
                 vmulq_laneq_f32(q5_d_0123, q8_d_0123, 0),
@@ -5582,20 +5559,10 @@ unsafe fn gemm_q6_k_8x4_work_fn_chunked(
             let q6 = &*weight_ptr.add(b);
             let q8 = &*input_ptr.add(b);
 
-            // Load d values
-            let d_vals: [f32; 8] = [
-                fp16_to_fp32(q6.d[0]),
-                fp16_to_fp32(q6.d[1]),
-                fp16_to_fp32(q6.d[2]),
-                fp16_to_fp32(q6.d[3]),
-                fp16_to_fp32(q6.d[4]),
-                fp16_to_fp32(q6.d[5]),
-                fp16_to_fp32(q6.d[6]),
-                fp16_to_fp32(q6.d[7]),
-            ];
-            let q6_d_0123: float32x4_t = vld1q_f32(d_vals.as_ptr());
-            let q6_d_4567: float32x4_t = vld1q_f32(d_vals.as_ptr().add(4));
-            let q8_d_0123: float32x4_t = vld1q_f32(q8.d.as_ptr());
+            // Load d values using vectorized fp16->f32 conversion
+            let q6_d_0123 = vld1q_f16_to_f32(q6.d.as_ptr());
+            let q6_d_4567 = vld1q_f16_to_f32(q6.d.as_ptr().add(4));
+            let q8_d_0123 = vld1q_f32(q8.d.as_ptr());
 
             // Compute scales with d multiplication
             let sbd_scale_0123: [float32x4_t; 4] = [
