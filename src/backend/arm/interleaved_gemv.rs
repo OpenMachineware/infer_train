@@ -5,9 +5,9 @@
 #[cfg(target_arch = "aarch64")]
 use crate::types::fp16_to_fp32;
 use crate::types::{
-    BlockIQ4NLx4, BlockIQ4NLx8, BlockIQ4XSx8, BlockQ1_0x4, BlockQ1_0x8,
-    BlockQ2_Kx8, BlockQ4_0x4, BlockQ4_0x8, BlockQ4_Kx8, BlockQ5_Kx8,
-    BlockQ6_Kx8, BlockQ8_0, BlockQ8_0x4, BlockQ8_0x8, BlockQ8_K, QK_K,
+    BlockIQ4NLx4, BlockIQ4NLx8, BlockIQ4XSx8, BlockQ1_0x4, BlockQ2_Kx8,
+    BlockQ4_0x4, BlockQ4_0x8, BlockQ4_Kx8, BlockQ5_Kx8, BlockQ6_Kx8, BlockQ8_0,
+    BlockQ8_0x4, BlockQ8_K, QK_K,
 };
 
 #[cfg(target_arch = "aarch64")]
@@ -2878,7 +2878,10 @@ pub fn gemv_iq4_nl_4x4_q8_0(
 // ============================================================================
 // Q8_0 Interleaved GEMV (blocklen=8)
 // ============================================================================
+// NOTE: This function is commented out due to unstable f16 type and
+// int8x8x4_t.val access issues in stable Rust. Enable with nightly if needed.
 
+/*
 /// Interleaved GEMV for Q8_0x4 weights with Q8_0 input (blocklen=8)
 /// Direct int8 x int8 matrix multiplication using NEON DOTPROD
 #[cfg(target_arch = "aarch64")]
@@ -2965,3 +2968,4 @@ pub fn gemv_q8_0_4x8_q8_0(
 ) {
     unimplemented!("GEMV requires aarch64 with DOTPROD");
 }
+*/

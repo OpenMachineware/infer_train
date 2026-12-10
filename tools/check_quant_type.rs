@@ -11,12 +11,7 @@ fn main() {
 
     // Find layer 0 weights
     for t in &gguf.tensors {
-        if t.name.contains("blk.0")
-            && (t.name.contains("gate")
-                || t.name.contains("up")
-                || t.name.contains("q.")
-                || t.name.contains("down"))
-        {
+        if t.name.contains("blk.0") {
             println!("{}: {:?}", t.name, t.quant_type);
         }
     }

@@ -11,6 +11,7 @@ pub mod gemm;
 pub mod gemv;
 pub mod gemv_k_extent;
 pub mod interleaved_gemm;
+pub mod interleaved_gemv;
 
 pub mod linear;
 pub mod quant;
