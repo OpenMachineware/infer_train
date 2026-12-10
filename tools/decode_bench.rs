@@ -1,5 +1,5 @@
 // Decode benchmark: test full inference performance
-// Compare our implementation with llama.cpp
+// Compare our implementation with reference
 
 use clap::Parser;
 use std::time::Instant;

@@ -2,7 +2,7 @@
 // Copyright 2026 Jia Liu
 
 //! GEMV performance benchmark tool
-//! Compares each vec_dot kernel against llama.cpp baseline
+//! Compares each vec_dot kernel against reference baseline
 
 use clap::Parser;
 use std::time::Instant;

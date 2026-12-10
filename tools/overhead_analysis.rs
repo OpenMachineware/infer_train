@@ -106,7 +106,7 @@ fn main() {
 
     let throughput = 1000.0 / (total_time / 1000.0);
     println!("Estimated throughput: {:.1} tok/s", throughput);
-    println!("llama.cpp: ~55 tok/s");
+    println!("reference: ~55 tok/s");
     println!();
 
     // Other overhead

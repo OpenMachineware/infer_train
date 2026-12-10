@@ -23,7 +23,7 @@ fn main() {
         arr
     };
 
-    // Decode using llama.cpp logic:
+    // Decode using reference logic:
     // a[l+0] = (ql[l+0] & 0xF) | (((qh[l] >> 0) & 3) << 4)
     let a0 = ((ql[0] & 0xF) as i32) | ((((qh[0] >> 0) & 3) as i32) << 4);
     println!("Decoded q6 value for a[0]: {} (should be 33)", a0);

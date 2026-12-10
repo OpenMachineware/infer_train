@@ -5,13 +5,14 @@
 // with K-extent optimization for L1 cache reuse
 
 use crate::types::{
-    BlockIQ4XS, BlockQ4_0, BlockQ4_K, BlockQ5_K, BlockQ6_K, BlockQ8_0,
-    BlockQ8_K, QK_K,
+    BlockIQ4NL, BlockIQ4XS, BlockQ4_0, BlockQ4_K, BlockQ5_K, BlockQ6_K,
+    BlockQ8_0, BlockQ8_K, QK_K,
 };
 
 use super::vec_dot::{
-    vec_dot_iq4_xs_q8_k, vec_dot_iq4_xs_q8_k_raw, vec_dot_q4_0_q8_0,
-    vec_dot_q4_k_q8_k_raw, vec_dot_q5_k_q8_k_raw, vec_dot_q6_k_q8_k_raw,
+    vec_dot_iq4_nl_q8_0, vec_dot_iq4_xs_q8_k, vec_dot_iq4_xs_q8_k_raw,
+    vec_dot_q4_0_q8_0, vec_dot_q4_k_q8_k_raw, vec_dot_q5_k_q8_k_raw,
+    vec_dot_q6_k_q8_k_raw,
 };
 
 pub const QK4_0: usize = 32;
@@ -390,12 +391,55 @@ pub unsafe fn gemv_q4_0_transposed(
     }
 }
 
+/// GEMV for IQ4_NL
+pub unsafe fn gemv_iq4_nl_transposed(
+    weight_data: &[u8],
+    weight_stride: usize,
+    input: &[BlockQ8_0],
+    output: &mut [f32],
+    out_features: usize,
+    in_features: usize,
+    _n_threads: usize,
+) {
+    use crate::types::BlockIQ4NL;
+
+    let nb = in_features / QK4_0;
+
+    for i in 0..out_features {
+        let col_offset = i * weight_stride;
+        let col_blocks: &[BlockIQ4NL] = std::slice::from_raw_parts(
+            weight_data.as_ptr().add(col_offset) as *const BlockIQ4NL,
+            nb,
+        );
+        output[i] = vec_dot_iq4_nl_q8_0(col_blocks, input);
+    }
+}
+
 // ============================================================================
 // Batch GEMV with single synchronization
 // ============================================================================
 
 /// Vec dot function type
 type VecDotFn = unsafe fn(*const u8, *const u8, usize) -> f32;
+
+/// IQ4_NL vec_dot for raw pointers (Q8_0 input)
+unsafe fn vec_dot_iq4_nl_q8_0_raw(
+    x: *const u8,
+    y: *const u8,
+    nb: usize,
+) -> f32 {
+    use crate::types::BlockIQ4NL;
+    let x_slice = std::slice::from_raw_parts(x as *const BlockIQ4NL, nb);
+    let y_slice = std::slice::from_raw_parts(y as *const BlockQ8_0, nb);
+    vec_dot_iq4_nl_q8_0(x_slice, y_slice)
+}
+
+/// Q4_0 vec_dot for raw pointers (Q8_0 input)
+unsafe fn vec_dot_q4_0_q8_0_raw(x: *const u8, y: *const u8, nb: usize) -> f32 {
+    let x_slice = std::slice::from_raw_parts(x as *const BlockQ4_0, nb);
+    let y_slice = std::slice::from_raw_parts(y as *const BlockQ8_0, nb);
+    vec_dot_q4_0_q8_0(x_slice, y_slice)
+}
 
 /// Get vec_dot function for quantization type
 fn get_vec_dot_fn(quant_type: crate::types::QuantType) -> Option<VecDotFn> {
@@ -404,6 +448,8 @@ fn get_vec_dot_fn(quant_type: crate::types::QuantType) -> Option<VecDotFn> {
         crate::types::QuantType::Q5_K => Some(vec_dot_q5_k_q8_k_raw),
         crate::types::QuantType::Q6_K => Some(vec_dot_q6_k_q8_k_raw),
         crate::types::QuantType::IQ4_XS => Some(vec_dot_iq4_xs_q8_k_raw),
+        crate::types::QuantType::Q4_0 => Some(vec_dot_q4_0_q8_0_raw),
+        crate::types::QuantType::IQ4_NL => Some(vec_dot_iq4_nl_q8_0_raw),
         _ => None,
     }
 }

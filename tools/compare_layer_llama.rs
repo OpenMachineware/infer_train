@@ -1,4 +1,4 @@
-// Compare layer output with llama.cpp reference
+// Compare layer output with reference reference
 // This helps identify which layer is producing wrong results
 
 use std::process::Command;
@@ -6,8 +6,8 @@ use std::process::Command;
 fn main() {
     println!("=== Layer-by-layer comparison ===\n");
 
-    // Check if llama.cpp is available
-    let llama_path = "/Users/jia/Desktop/infer_train/llama.cpp-1.0.0/build/bin/llama-cli";
+    // Check if reference is available
+    let llama_path = "/Users/jia/Desktop/infer_train/reference-1.0.0/build/bin/llama-cli";
 
     let output = Command::new(llama_path)
         .arg("--model")
@@ -23,13 +23,13 @@ fn main() {
 
     match output {
         Ok(output) => {
-            println!("llama.cpp output:");
+            println!("reference output:");
             println!("stdout: {}", String::from_utf8_lossy(&output.stdout));
             println!("stderr: {}", String::from_utf8_lossy(&output.stderr));
         }
         Err(e) => {
-            println!("Failed to run llama.cpp: {}", e);
-            println!("Make sure llama.cpp is compiled at: {}", llama_path);
+            println!("Failed to run reference: {}", e);
+            println!("Make sure reference is compiled at: {}", llama_path);
         }
     }
 

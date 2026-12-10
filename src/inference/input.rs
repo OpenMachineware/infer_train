@@ -16,6 +16,9 @@ pub struct QuantizedInput {
 /// Batch quantized input for prefill: [n_tokens * n_blocks]
 pub struct QuantizedInputBatch {
     pub q8_0: Vec<BlockQ8_0>,
+    /// Interleaved Q8_0 format for efficient GEMM (4 tokens interleaved)
+    /// Used for Q4_0 and IQ4_NL weights
+    pub q8_0_interleaved: Vec<BlockQ8_0x4>,
     pub q8_k: Vec<BlockQ8_K>,
     /// Interleaved Q8_K format for efficient GEMM (4 tokens interleaved)
     pub q8_k_interleaved: Vec<BlockQ8_Kx4>,
@@ -27,8 +30,9 @@ pub struct QuantizedInputBatch {
 pub enum QuantFormat {
     None,
     Q8_0,
+    Q8_0x4, // Interleaved format for Q4_0/IQ4_NL batch GEMM
     Q8_K,
-    Q8_Kx4, // Interleaved format for batch GEMM
+    Q8_Kx4, // Interleaved format for K-quants batch GEMM
 }
 
 impl QuantizedInput {
@@ -38,7 +42,7 @@ impl QuantizedInput {
 
     pub fn resize(&mut self, in_features: usize, format: QuantFormat) {
         match format {
-            QuantFormat::Q8_0 => {
+            QuantFormat::Q8_0 | QuantFormat::Q8_0x4 => {
                 let nb = (in_features + QK8_0 - 1) / QK8_0;
                 if self.q8_0.len() != nb {
                     self.q8_0.resize(nb, BlockQ8_0 { d: 0, qs: [0; QK8_0] });
@@ -60,6 +64,7 @@ impl QuantizedInputBatch {
     pub fn new() -> Self {
         Self {
             q8_0: Vec::new(),
+            q8_0_interleaved: Vec::new(),
             q8_k: Vec::new(),
             q8_k_interleaved: Vec::new(),
             active: QuantFormat::None,
@@ -80,6 +85,18 @@ impl QuantizedInputBatch {
                 let nb = n_tokens * ((in_features + QK8_0 - 1) / QK8_0);
                 if self.q8_0.len() != nb {
                     self.q8_0.resize(nb, BlockQ8_0 { d: 0, qs: [0; QK8_0] });
+                }
+            }
+            QuantFormat::Q8_0x4 => {
+                // Interleaved format: n_tokens/4 groups of blocks
+                assert!(
+                    n_tokens % 4 == 0,
+                    "n_tokens must be multiple of 4 for Q8_0x4"
+                );
+                let nb = (n_tokens / 4) * ((in_features + QK8_0 - 1) / QK8_0);
+                if self.q8_0_interleaved.len() != nb {
+                    self.q8_0_interleaved
+                        .resize(nb, BlockQ8_0x4 { d: [0; 4], qs: [0; 128] });
                 }
             }
             QuantFormat::Q8_K => {
@@ -131,7 +148,7 @@ impl QuantizedInputBatch {
                     out_block.d[i] = self.q8_k[in_idx].d;
                 }
 
-                // Interleave qs data - follows llama.cpp's ggml_quantize_mat_q8_K_4x4_generic:
+                // Interleave qs data - follows reference's ggml_quantize_mat_q8_K_4x4_generic:
                 // For blck_size_interleave = 4:
                 // src_offset = (j / 16) * 4 + (j % 4)  - element index
                 // src_id = (j % 16) / 4                  - token index
@@ -144,7 +161,7 @@ impl QuantizedInputBatch {
                     out_block.qs[j] = self.q8_k[in_idx].qs[src_offset];
                 }
 
-                // Interleave bsums - llama.cpp NEON layout:
+                // Interleave bsums - reference NEON layout:
                 // bsums[0..15] = token 0's 16 bsums
                 // bsums[16..31] = token 1's 16 bsums
                 // bsums[32..47] = token 2's 16 bsums

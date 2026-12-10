@@ -21,7 +21,7 @@ fn main() {
 
     // Also check what "Hello" should generate
     println!("\n=== Expected response for 'Hello' ===");
-    println!("With llama.cpp, the expected response is:");
+    println!("With reference, the expected response is:");
     println!("Okay, the user said \"Hello\". I need to respond appropriately. Since I'm a");
     println!("\nFirst few tokens should be something like: ' Okay' or ',' etc.");
 

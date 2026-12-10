@@ -30,7 +30,7 @@ fn f16_to_f32(bits: u16) -> f32 {
     }
 }
 
-/// Reference implementation matching llama.cpp
+/// Reference implementation matching reference
 fn vec_dot_iq4_xs_q8_k_ref(
     x_qs: &[u8; 128],
     x_scales_l: &[u8; 4],
@@ -180,13 +180,13 @@ fn main() {
     let test_scales_l: [u8; 4] = [0x12, 0x34, 0x56, 0x78];
     let test_scales_h: u16 = 0x1234;
 
-    // llama.cpp way
+    // reference way
     let mut h = test_scales_h;
     for ib in (0..8).step_by(2) {
         let ls1 = (test_scales_l[ib / 2] & 0xf) as u32 | ((h as u32) << 4) & 0x30;
         let ls2 = (test_scales_l[ib / 2] >> 4) as u32 | ((h as u32) << 2) & 0x30;
         h >>= 4;
-        println!("llama.cpp ib={} ls1={} (after-32={}) ls2={} (after-32={})",
+        println!("reference ib={} ls1={} (after-32={}) ls2={} (after-32={})",
             ib, ls1, ls1 as i32 - 32, ls2, ls2 as i32 - 32);
     }
 

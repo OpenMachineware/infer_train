@@ -28,7 +28,7 @@ fn f16_to_f32(bits: u16) -> f32 {
     }
 }
 
-/// llama.cpp implementation (exact copy)
+/// reference implementation (exact copy)
 fn vec_dot_iq4_xs_llama(
     x_qs: &[u8; 128],
     x_scales_l: &[u8; 4],
@@ -144,7 +144,7 @@ fn main() {
         println!("Test: {}", desc);
         println!("  scales_l: {:?}", scales_l);
         println!("  scales_h: 0x{:04X}", scales_h);
-        println!("  llama.cpp: {}", llama_result);
+        println!("  reference: {}", llama_result);
         println!("  my impl:   {}", my_result);
         println!("  diff: {} {}", diff, if diff.abs() < 0.01 { "OK" } else { "MISMATCH!" });
         println!();
@@ -160,7 +160,7 @@ fn main() {
         let diff = (llama_result - my_result).abs();
 
         println!("Test: {}", desc);
-        println!("  llama.cpp: {}", llama_result);
+        println!("  reference: {}", llama_result);
         println!("  my impl:   {}", my_result);
         println!("  diff: {} {}", diff, if diff.abs() < 0.01 { "OK" } else { "MISMATCH!" });
         println!();

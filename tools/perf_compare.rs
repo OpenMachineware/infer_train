@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0-or-later
 // Copyright 2026 Jia Liu
 
-//! Detailed performance comparison: our implementation vs llama.cpp
+//! Detailed performance comparison: our implementation vs reference
 
 use clap::Parser;
 
@@ -14,7 +14,7 @@ struct Args {
 
 fn main() {
     println!(
-        "=== Performance Comparison: Our Implementation vs llama.cpp ===\n"
+        "=== Performance Comparison: Our Implementation vs reference ===\n"
     );
 
     // Qwen3-0.6B dimensions
@@ -23,8 +23,8 @@ fn main() {
     let n_layers = 28;
     let vocab_size = 151936;
 
-    // llama.cpp performance (measured on same hardware)
-    let llama_cpp_tps = 55.0; // tok/s
+    // reference performance (measured on same hardware)
+    let reference_tps = 55.0; // tok/s
 
     // Our measured performance from gemv_bench
     let our_qkv_gops = 40.18; // GOPS for 896x1024
@@ -86,9 +86,9 @@ fn main() {
     // Calculate throughput
     let our_tps = 1.0 / total_decode_time;
     println!("=== Throughput Comparison ===");
-    println!("llama.cpp: {:.1} tok/s", llama_cpp_tps);
+    println!("reference: {:.1} tok/s", reference_tps);
     println!("Ours: {:.1} tok/s", our_tps);
-    println!("Ratio: {:.2}x", our_tps / llama_cpp_tps);
+    println!("Ratio: {:.2}x", our_tps / reference_tps);
     println!();
 
     // GEMV GOPS comparison
@@ -98,10 +98,10 @@ fn main() {
     println!("Our Output: {:.1} GOPS", our_output_gops);
     println!();
 
-    // Estimate llama.cpp GOPS from their throughput
-    let llama_cpp_total_time = 1.0 / llama_cpp_tps;
-    let llama_cpp_gops = total_ops as f64 / llama_cpp_total_time / 1e9;
-    println!("llama.cpp effective GOPS: {:.1}", llama_cpp_gops);
+    // Estimate reference GOPS from their throughput
+    let reference_total_time = 1.0 / reference_tps;
+    let reference_gops = total_ops as f64 / reference_total_time / 1e9;
+    println!("reference effective GOPS: {:.1}", reference_gops);
     println!(
         "Our average GOPS: {:.1}",
         total_ops as f64 / total_gemv_time / 1e9

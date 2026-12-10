@@ -15,7 +15,7 @@ use crate::types::{
 
 /// Convert 8 BlockQ5_K to 1 BlockQ5_Kx8
 ///
-/// Follows llama.cpp's make_block_q5_Kx8 implementation
+/// Follows reference's make_block_q5_Kx8 implementation
 /// interleave_block = 8 or 4 (blocklen)
 #[inline]
 pub fn repack_q5_k_to_x8(input: &[BlockQ5_K; 8]) -> BlockQ5_Kx8 {
@@ -33,7 +33,7 @@ pub fn repack_q5_k_to_x8(input: &[BlockQ5_K; 8]) -> BlockQ5_Kx8 {
         out.dmin[i] = input[i].dmin;
     }
 
-    // 2. Interleave qs data - following llama.cpp
+    // 2. Interleave qs data - following reference
     // end = QK_K * 4 / interleave_block = 256 * 4 / 4 = 256
     // For each iteration, copy interleave_block bytes
     // Note: For blocklen=4 GEMV, interleave_block=4
@@ -50,7 +50,7 @@ pub fn repack_q5_k_to_x8(input: &[BlockQ5_K; 8]) -> BlockQ5_Kx8 {
         );
     }
 
-    // 3. Interleave qh data - following llama.cpp
+    // 3. Interleave qh data - following reference
     // end / 4 = 32 iterations
     for i in 0..(END / 4) {
         let src_id = i % 8;
@@ -62,7 +62,7 @@ pub fn repack_q5_k_to_x8(input: &[BlockQ5_K; 8]) -> BlockQ5_Kx8 {
         );
     }
 
-    // 4. Repack scales - following llama.cpp exactly
+    // 4. Repack scales - following reference exactly
     // BlockQ5_K scales layout: 12 bytes, contains 8 scales and 8 mins (6 bits each)
     for i in 0..4 {
         let mut s = [0u8; 8];
@@ -170,7 +170,7 @@ pub fn repack_weight_q5_k(
 
 /// Convert 4 BlockQ8_K to 1 BlockQ8_Kx4
 ///
-/// Follows llama.cpp's ggml_quantize_mat_q8_K_4x4_generic implementation
+/// Follows reference's ggml_quantize_mat_q8_K_4x4_generic implementation
 /// with blck_size_interleave = 4 (not 8!)
 ///
 /// Element-wise interleaving with groups of 4:
@@ -193,7 +193,7 @@ pub fn repack_q8_k_to_x4(input: &[BlockQ8_K; 4]) -> BlockQ8_Kx4 {
         out.d[i] = input[i].d;
     }
 
-    // Interleave qs data - follows llama.cpp's ggml_quantize_mat_q8_K_4x4_generic:
+    // Interleave qs data - follows reference's ggml_quantize_mat_q8_K_4x4_generic:
     // For blck_size_interleave = 4:
     // src_offset = (j / 16) * 4 + (j % 4)  - element index
     // src_id = (j % 16) / 4                  - token index
@@ -204,7 +204,7 @@ pub fn repack_q8_k_to_x4(input: &[BlockQ8_K; 4]) -> BlockQ8_Kx4 {
         out.qs[j] = input[src_id].qs[src_offset];
     }
 
-    // Interleave bsums data - llama.cpp NEON layout:
+    // Interleave bsums data - reference NEON layout:
     // bsums[0..15] = token 0's 16 bsums
     // bsums[16..31] = token 1's 16 bsums
     // bsums[32..47] = token 2's 16 bsums
@@ -339,7 +339,7 @@ mod tests {
 
 /// Convert 8 BlockQ4_K to 1 BlockQ4_Kx8
 ///
-/// Follows llama.cpp's make_block_q4_Kx8 implementation
+/// Follows reference's make_block_q4_Kx8 implementation
 #[inline]
 pub fn repack_q4_k_to_x8(input: &[BlockQ4_K; 8]) -> BlockQ4_Kx8 {
     let mut out = BlockQ4_Kx8 {
@@ -458,7 +458,7 @@ pub fn repack_weight_q4_k(
 
 /// Convert 8 BlockQ6_K to 1 BlockQ6_Kx8
 ///
-/// Follows llama.cpp's make_block_q6_Kx8 implementation
+/// Follows reference's make_block_q6_Kx8 implementation
 #[inline]
 pub fn repack_q6_k_to_x8(input: &[BlockQ6_K; 8]) -> BlockQ6_Kx8 {
     let mut out = BlockQ6_Kx8 {
@@ -549,7 +549,7 @@ pub fn repack_weight_q6_k(
 /// Q4_0 uses 32 elements per block with 4-bit quantization.
 /// BlockQ4_0x4 interleaves 4 blocks for SIMD efficiency.
 ///
-/// Following llama.cpp's make_block_q4_0x4 layout:
+/// Following reference's make_block_q4_0x4 layout:
 /// - src_id = i % 4 (which source block)
 /// - src_offset = (i / 4) * blck_size_interleave
 /// - dst_offset = i * blck_size_interleave
@@ -563,7 +563,7 @@ pub fn repack_q4_0_to_x4(input: &[BlockQ4_0; 4]) -> BlockQ4_0x4 {
         out.d[i] = input[i].d;
     }
 
-    // Interleave qs data following llama.cpp layout
+    // Interleave qs data following reference layout
     // blck_size_interleave = 4
     // end = QK4_0 * 2 / blck_size_interleave = 32 * 2 / 4 = 16
     const BLCK_SIZE_INTERLEAVE: usize = 4;
@@ -657,7 +657,7 @@ pub fn repack_weight_q4_0(
 /// Q8_0 uses 32 elements per block with 8-bit quantization.
 /// BlockQ8_0x4 interleaves 4 blocks for SIMD efficiency.
 ///
-/// Following llama.cpp's ggml_quantize_mat_q8_0_4x4_generic layout:
+/// Following reference's ggml_quantize_mat_q8_0_4x4_generic layout:
 /// qs[j] = srcv[src_id][src_offset]
 /// where:
 ///   src_offset = (j / (4 * blck_size_interleave)) * blck_size_interleave + (j % blck_size_interleave)
@@ -672,7 +672,7 @@ pub fn repack_q8_0_to_x4(input: &[BlockQ8_0; 4]) -> BlockQ8_0x4 {
         out.d[i] = input[i].d;
     }
 
-    // Interleave qs data following llama.cpp layout
+    // Interleave qs data following reference layout
     // blck_size_interleave = 4
     const BLCK_SIZE_INTERLEAVE: usize = 4;
     const QK8: usize = 32;
@@ -836,7 +836,7 @@ pub fn repack_weight_iq4_xs(
 /// Convert 4 BlockIQ4NL to 1 BlockIQ4NLx4
 ///
 /// IQ4_NL uses 32 elements per block with 4-bit nonlinear quantization.
-/// Layout follows llama.cpp's block_iq4_nlx4:
+/// Layout follows reference's block_iq4_nlx4:
 /// qs[k * ncols_interleaved * blocklen + j * blocklen + i]
 /// where:
 ///   ncols_interleaved = 4
@@ -920,7 +920,7 @@ pub fn repack_weight_iq4_nl(
 /// Convert 8 BlockIQ4NL to 1 BlockIQ4NLx8
 ///
 /// IQ4_NL uses 32 elements per block with 4-bit nonlinear quantization.
-/// Layout follows llama.cpp's block_iq4_nlx8:
+/// Layout follows reference's block_iq4_nlx8:
 /// qs[k * ncols_interleaved * blocklen + j * blocklen + i]
 /// where:
 ///   ncols_interleaved = 8
@@ -936,31 +936,26 @@ pub fn repack_iq4_nl_to_x8(input: &[BlockIQ4NL; 8]) -> BlockIQ4NLx8 {
         out.d[i] = input[i].d;
     }
 
-    // Interleave qs - following llama.cpp layout:
-    // qs[k * ncols_interleaved * blocklen + j * blocklen + i]
-    // where ncols_interleaved = 8, blocklen = 8, k in 0..2
-    // This simplifies to: qs[j * 8 + i] for the first half, then qs[64 + j * 8 + i] for second half
-    // But actual layout is more like:
-    // For k in 0..2, for j in 0..8, for i in 0..8:
-    //   dst[k * 64 + j * 8 + i] = src[j][k * 8 + i]
+    // Interleave qs - following reference's make_block_iq4_nlx8:
+    // Each BlockIQ4NL has 16 bytes of qs (32 x 4-bit values)
+    // 8 blocks = 128 bytes total
+    // blck_size_interleave = 8
+    // end = QK4_NL * 4 / blck_size_interleave = 32 * 4 / 8 = 16
+    //
+    // for i in 0..16:
+    //   src_id = i % 8
+    //   src_offset = (i / 8) * 8
+    //   dst_offset = i * 8
+    //   copy 8 bytes from input[src_id].qs[src_offset..src_offset+8] to out.qs[dst_offset..dst_offset+8]
 
-    const QK4: usize = 32;
-    const BLCK_SIZE: usize = 8;
+    for i in 0..16 {
+        let src_id = i % 8;
+        let src_offset = (i / 8) * 8;
+        let dst_offset = i * 8;
 
-    // Each block has 16 bytes = 128 bits of qs
-    // We need to interleave 8 blocks
-    // Layout: for each chunk of 8 positions, put 1 byte from each of 8 blocks
-    // Then move to next chunk
-
-    for k in 0..(QK4 / BLCK_SIZE) {
-        // 0..4 iterations
-        for j in 0..8 {
-            for i in 0..BLCK_SIZE {
-                let src_offset = k * BLCK_SIZE + i;
-                let dst_offset = k * 8 * BLCK_SIZE + j * BLCK_SIZE + i;
-                out.qs[dst_offset] = input[j].qs[src_offset];
-            }
-        }
+        // Copy 8 bytes
+        out.qs[dst_offset..dst_offset + 8]
+            .copy_from_slice(&input[src_id].qs[src_offset..src_offset + 8]);
     }
 
     out

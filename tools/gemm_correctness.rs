@@ -3,9 +3,7 @@ use clap::Parser;
 use std::time::Instant;
 
 #[cfg(target_arch = "aarch64")]
-use infer_train::backend::arm::gemm::{
-    mul_mat_q5_k, mul_mat_q5_k_parallel_safe,
-};
+use infer_train::backend::arm::gemm::mul_mat_q5_k;
 #[cfg(target_arch = "aarch64")]
 use infer_train::types::{BlockQ8_K, QK_K};
 
@@ -73,7 +71,7 @@ fn main() {
 
     println!("\nRunning parallel_safe GEMM...");
     let start = Instant::now();
-    mul_mat_q5_k_parallel_safe(
+    mul_mat_q5_k(
         &weight_data,
         0,
         &input,

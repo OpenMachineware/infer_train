@@ -1024,7 +1024,7 @@ pub fn gemv_q6_k_x8_q8_k(
 // Q4_K Interleaved GEMV
 // ============================================================================
 
-/// Decode BlockQ4_Kx8/BlockQ5_Kx8 scales and mins (follows llama.cpp's decode_q_Kx8_6bit_scales)
+/// Decode BlockQ4_Kx8/BlockQ5_Kx8 scales and mins (follows reference's decode_q_Kx8_6bit_scales)
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
 unsafe fn decode_scales_mins(

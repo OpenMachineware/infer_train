@@ -7,14 +7,14 @@
 // - Dynamic chunk size: start from 16, adapt for thread count
 
 use crate::types::{
-    BlockIQ4XS, BlockQ4_0, BlockQ4_K, BlockQ5_K, BlockQ6_K, BlockQ8_0,
-    BlockQ8_K, QK_K,
+    BlockIQ4NL, BlockIQ4XS, BlockQ4_0, BlockQ4_K, BlockQ5_K, BlockQ6_K,
+    BlockQ8_0, BlockQ8_K, QK_K,
 };
 
 use super::vec_dot::{
-    has_mmla, vec_dot_iq4_xs_q8_k, vec_dot_q4_0_q8_0, vec_dot_q4_k_q8_k,
-    vec_dot_q4_k_q8_k_2rows, vec_dot_q4_k_q8_k_2rows_1input, vec_dot_q5_k_q8_k,
-    vec_dot_q5_k_q8_k_2rows_1input, vec_dot_q6_k_q8_k,
+    has_mmla, vec_dot_iq4_nl_q8_0, vec_dot_iq4_xs_q8_k, vec_dot_q4_0_q8_0,
+    vec_dot_q4_k_q8_k, vec_dot_q4_k_q8_k_2rows, vec_dot_q4_k_q8_k_2rows_1input,
+    vec_dot_q5_k_q8_k, vec_dot_q5_k_q8_k_2rows_1input, vec_dot_q6_k_q8_k,
     vec_dot_q6_k_q8_k_2rows_1input, vec_dot_q6_k_q8_k_2rows_1input_mmla,
 };
 
@@ -651,6 +651,43 @@ unsafe fn gemm_q4_0_one_chunk(
     }
 }
 
+/// Single-threaded IQ4_NL GEMM kernel
+#[inline(always)]
+unsafe fn gemm_iq4_nl_one_chunk(
+    weight_ptr: *const u8,
+    input_ptr: *const BlockQ8_0,
+    output_ptr: *mut f32,
+    nb: usize,
+    row_stride: usize,
+    out_features: usize,
+    ir0_start: usize,
+    ir0_end: usize,
+    ir1_start: usize,
+    ir1_end: usize,
+) {
+    for iir1 in (ir1_start..ir1_end).step_by(MICRO) {
+        let ir1_block_end = (iir1 + MICRO).min(ir1_end);
+
+        for iir0 in (ir0_start..ir0_end).step_by(MICRO) {
+            let ir0_block_end = (iir0 + MICRO).min(ir0_end);
+
+            for ir1 in iir1..ir1_block_end {
+                let input_slice =
+                    std::slice::from_raw_parts(input_ptr.add(ir1 * nb), nb);
+
+                for ir0 in iir0..ir0_block_end {
+                    let row_blocks: &[BlockIQ4NL] = std::slice::from_raw_parts(
+                        weight_ptr.add(ir0 * row_stride) as *const BlockIQ4NL,
+                        nb,
+                    );
+                    let result = vec_dot_iq4_nl_q8_0(row_blocks, input_slice);
+                    *output_ptr.add(ir1 * out_features + ir0) = result;
+                }
+            }
+        }
+    }
+}
+
 /// Batched GEMV for Q4_0
 pub fn mul_mat_q4_0(
     weight_data: &[u8],
@@ -709,6 +746,89 @@ pub fn mul_mat_q4_0(
         let ir1_end = (ir1_start + work.dr1).min(work.n_tokens);
 
         gemm_q4_0_one_chunk(
+            work.weight_ptr as *const u8,
+            work.input_ptr as *const BlockQ8_0,
+            work.output_ptr as *mut f32,
+            work.nb,
+            work.row_stride,
+            work.out_features,
+            ir0_start,
+            ir0_end,
+            ir1_start,
+            ir1_end,
+        );
+    }
+
+    unsafe {
+        crate::backend::thread_pool::parallel_stealing_raw(
+            n_chunks,
+            n_threads,
+            work_fn,
+            &work as *const _ as *const u8,
+        );
+    }
+
+    Ok(())
+}
+
+/// Batched GEMV for IQ4_NL
+pub fn mul_mat_iq4_nl(
+    weight_data: &[u8],
+    weight_stride: usize,
+    input: &[BlockQ8_0],
+    output: &mut [f32],
+    out_features: usize,
+    in_features: usize,
+    n_tokens: usize,
+    n_threads: usize,
+) -> Result<(), String> {
+    let nb = in_features / QK4_0;
+    let row_stride = weight_stride;
+
+    let (nchunk0, nchunk1, _chunk_size) =
+        compute_chunk_params(out_features, n_tokens, n_threads);
+    let n_chunks = nchunk0 * nchunk1;
+    let dr0 = (out_features + nchunk0 - 1) / nchunk0;
+    let dr1 = (n_tokens + nchunk1 - 1) / nchunk1;
+
+    #[repr(C)]
+    struct Work {
+        weight_ptr: usize,
+        input_ptr: usize,
+        output_ptr: usize,
+        nb: usize,
+        row_stride: usize,
+        out_features: usize,
+        n_tokens: usize,
+        nchunk0: usize,
+        dr0: usize,
+        dr1: usize,
+    }
+
+    let work = Work {
+        weight_ptr: weight_data.as_ptr() as usize,
+        input_ptr: input.as_ptr() as usize,
+        output_ptr: output.as_mut_ptr() as usize,
+        nb,
+        row_stride,
+        out_features,
+        n_tokens,
+        nchunk0,
+        dr0,
+        dr1,
+    };
+
+    unsafe fn work_fn(chunk_idx: usize, _tid: usize, data: *const u8) {
+        let work = &*(data as *const Work);
+        let ichunk0 = chunk_idx % work.nchunk0;
+        let ichunk1 = chunk_idx / work.nchunk0;
+
+        let ir0_start = ichunk0 * work.dr0;
+        let ir0_end = (ir0_start + work.dr0).min(work.out_features);
+        let ir1_start = ichunk1 * work.dr1;
+        let ir1_end = (ir1_start + work.dr1).min(work.n_tokens);
+
+        gemm_iq4_nl_one_chunk(
             work.weight_ptr as *const u8,
             work.input_ptr as *const BlockQ8_0,
             work.output_ptr as *mut f32,

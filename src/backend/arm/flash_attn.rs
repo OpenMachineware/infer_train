@@ -6,7 +6,7 @@
 #[cfg(target_arch = "aarch64")]
 use std::arch::aarch64::*;
 
-/// Fast NEON exp approximation (adapted from llama.cpp/ARM)
+/// Fast NEON exp approximation (adapted from reference/ARM)
 /// Maximum error ~1.5 ULPs, numbers above 88.38 flush to inf, below -103.97 flush to zero
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
@@ -838,11 +838,11 @@ pub fn flash_attn_q8_0_optimized(
 
 /// Tile sizes for flash attention
 const Q_TILE_SZ: usize = 32; // Number of Q vectors per tile
-const KV_TILE_SZ: usize = 64; // Number of KV rows per tile (llama.cpp uses 64)
+const KV_TILE_SZ: usize = 64; // Number of KV rows per tile (reference uses 64)
 
 /// SIMD-optimized small GEMM for attention
 /// Computes C[M x N] += A[M x K] * B[K x N]
-/// Based on llama.cpp's simd_gemm with 4x4 microkernel
+/// Based on reference's simd_gemm with 4x4 microkernel
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
 unsafe fn simd_gemm(
@@ -856,7 +856,7 @@ unsafe fn simd_gemm(
     use std::arch::aarch64::*;
 
     const EPR: usize = 4; // NEON processes 4 floats at a time
-    const RM: usize = 4; // Process 4 rows at a time (like llama.cpp)
+    const RM: usize = 4; // Process 4 rows at a time (like reference)
     const RN: usize = 4; // Process 4 vector-widths at a time (16 floats)
 
     // Main loop: 4x16 microkernel
@@ -1781,7 +1781,7 @@ mod attn_scratch {
     }
 }
 
-/// Flash Attention using tiled GEMM approach (based on llama.cpp)
+/// Flash Attention using tiled GEMM approach (based on reference)
 /// Phase 1: Q×K^T → KQ matrix (vectorized GEMM)
 /// Phase 2: Softmax on KQ rows
 /// Phase 3: Score×V → Output (vectorized GEMM)
@@ -2597,12 +2597,12 @@ pub fn flash_attn_q8_0_multihead(
 }
 
 // ============================================================================
-// Multi-threaded decode Flash Attention (following llama.cpp's split KV path)
+// Multi-threaded decode Flash Attention (following reference's split KV path)
 // ============================================================================
 
 /// Multi-threaded Flash Attention for decode
 /// Parallelizes across heads when KV length < 512, or uses split KV otherwise.
-/// Follows llama.cpp's strategy from ggml_flash_attn_ext_f16
+/// Follows reference's strategy from ggml_flash_attn_ext_f16
 #[cfg(target_arch = "aarch64")]
 pub fn flash_attn_decode_parallel(
     q: &[f32],          // [n_heads, head_dim]

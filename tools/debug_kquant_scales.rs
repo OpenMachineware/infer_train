@@ -1,5 +1,5 @@
 // Debug K-quant scales/mins encoding
-// Compare my implementation with llama.cpp reference
+// Compare my implementation with reference reference
 
 use std::mem;
 
@@ -7,8 +7,8 @@ const KMASK1: u32 = 0x3f3f3f3f;
 const KMASK2: u32 = 0x0f0f0f0f;
 const KMASK3: u32 = 0x03030303;
 
-/// llama.cpp reference implementation for Q4_K/Q5_K scales decoding
-fn decode_scales_llama_cpp(scales_bytes: &[u8; 12]) -> ([u8; 8], [u8; 8]) {
+/// reference reference implementation for Q4_K/Q5_K scales decoding
+fn decode_scales_reference(scales_bytes: &[u8; 12]) -> ([u8; 8], [u8; 8]) {
     let mut utmp: [u32; 4] = [0; 4];
     unsafe {
         std::ptr::copy_nonoverlapping(
@@ -18,7 +18,7 @@ fn decode_scales_llama_cpp(scales_bytes: &[u8; 12]) -> ([u8; 8], [u8; 8]) {
         );
     }
 
-    // llama.cpp decoding:
+    // reference decoding:
     // utmp[3] = ((utmp[2] >> 4) & kmask2) | (((utmp[1] >> 6) & kmask3) << 4);
     // uaux = utmp[1] & kmask1;
     // utmp[1] = (utmp[2] & kmask2) | (((utmp[0] >> 6) & kmask3) << 4);
@@ -104,7 +104,7 @@ fn decode_scales_my_q5k(scales_bytes: &[u8; 12]) -> ([u8; 8], [u8; 8]) {
         );
     }
 
-    // My Q5_K implementation (matches llama.cpp)
+    // My Q5_K implementation (matches reference)
     utmp[3] = ((utmp[2] >> 4) & KMASK2) | (((utmp[1] >> 6) & KMASK3) << 4);
     let uaux = utmp[1] & KMASK1;
     utmp[1] = (utmp[2] & KMASK2) | (((utmp[0] >> 6) & KMASK3) << 4);
@@ -157,25 +157,25 @@ fn main() {
         println!("\n=== Test case {} ===", idx + 1);
         println!("Input bytes: {:02X?}", test);
 
-        let (scales_llama, mins_llama) = decode_scales_llama_cpp(test);
-        println!("\nllama.cpp reference:");
-        println!("  scales: {:?}", scales_llama);
-        println!("  mins:   {:?}", mins_llama);
+        let (scales_ref, mins_ref) = decode_scales_reference(test);
+        println!("\nreference reference:");
+        println!("  scales: {:?}", scales_ref);
+        println!("  mins:   {:?}", mins_ref);
 
         let (scales_my_q4k, mins_my_q4k) = decode_scales_my_q4k(test);
         println!("\nMy Q4_K implementation:");
         println!("  scales: {:?}", scales_my_q4k);
         println!("  mins:   {:?}", mins_my_q4k);
-        let scales_match = scales_llama == scales_my_q4k;
-        let mins_match = mins_llama == mins_my_q4k;
+        let scales_match = scales_ref == scales_my_q4k;
+        let mins_match = mins_ref == mins_my_q4k;
         println!("  scales match: {}, mins match: {}", scales_match, mins_match);
 
         let (scales_my_q5k, mins_my_q5k) = decode_scales_my_q5k(test);
         println!("\nMy Q5_K implementation:");
         println!("  scales: {:?}", scales_my_q5k);
         println!("  mins:   {:?}", mins_my_q5k);
-        let scales_match = scales_llama == scales_my_q5k;
-        let mins_match = mins_llama == mins_my_q5k;
+        let scales_match = scales_ref == scales_my_q5k;
+        let mins_match = mins_ref == mins_my_q5k;
         println!("  scales match: {}, mins match: {}", scales_match, mins_match);
     }
 
@@ -197,14 +197,14 @@ fn main() {
             test[j] = ((hash >> (j * 5)) & 0xFF) as u8;
         }
 
-        let (s_llama, m_llama) = decode_scales_llama_cpp(&test);
+        let (s_ref, m_ref) = decode_scales_reference(&test);
         let (s_q4k, m_q4k) = decode_scales_my_q4k(&test);
         let (s_q5k, m_q5k) = decode_scales_my_q5k(&test);
 
-        if s_llama != s_q4k || m_llama != m_q4k {
+        if s_ref != s_q4k || m_ref != m_q4k {
             mismatches_q4k += 1;
         }
-        if s_llama != s_q5k || m_llama != m_q5k {
+        if s_ref != s_q5k || m_ref != m_q5k {
             mismatches_q5k += 1;
         }
     }

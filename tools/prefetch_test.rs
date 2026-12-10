@@ -1,8 +1,13 @@
 // Test prefetch effectiveness
+// Note: This tool requires nightly Rust for stdarch_aarch64_prefetch
+// Run with: cargo +nightly run --release --bin prefetch_test
+
+// #![cfg_attr(target_arch = "aarch64", feature(stdarch_aarch64_prefetch))]
+
 use std::time::Instant;
 
-#[cfg(target_arch = "aarch64")]
-use std::arch::aarch64::_prefetch;
+// #[cfg(target_arch = "aarch64")]
+// use std::arch::aarch64::_prefetch;
 
 fn main() {
     let size = 1024 * 1024 * 100; // 100MB
@@ -22,6 +27,7 @@ fn main() {
     sum = 0;
     for i in 0..size / 64 {
         #[cfg(target_arch = "aarch64")]
+        #[cfg(feature = "stdarch_aarch64_prefetch")]
         unsafe {
             _prefetch::<0, 3>(data.as_ptr().add((i + 8) * 64) as *const i8);
         }

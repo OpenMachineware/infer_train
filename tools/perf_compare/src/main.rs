@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0-or-later
 // Copyright 2026 Jia Liu
 
-//! Performance comparison tool: infer_train vs llama.cpp
+//! Performance comparison tool: infer_train vs reference
 //!
 //! Measures:
 //! - Prefill throughput (tokens/sec)
@@ -16,7 +16,7 @@ use std::time::Instant;
 
 #[derive(Parser)]
 #[command(name = "perf_compare")]
-#[command(about = "Compare inference performance with llama.cpp")]
+#[command(about = "Compare inference performance with reference")]
 struct Cli {
     /// Model path
     #[arg(short, long)]
@@ -81,7 +81,7 @@ struct PerfRatio {
 #[derive(Debug, Serialize)]
 struct ComparisonResult {
     ours: PerfMetrics,
-    llama_cpp: PerfMetrics,
+    reference: PerfMetrics,
     ratio: PerfRatio,
 }
 
@@ -102,8 +102,8 @@ fn main() {
         let _ = run_ours(&cli.model, &cli.prompt, 10);
     }
     for i in 0..cli.warmup {
-        println!("Warmup {}/{} (llama.cpp)...", i + 1, cli.warmup);
-        let _ = run_llama_cpp(&cli.llama_cli, &cli.model, &cli.prompt, 10);
+        println!("Warmup {}/{} (reference)...", i + 1, cli.warmup);
+        let _ = run_reference(&cli.llama_cli, &cli.model, &cli.prompt, 10);
     }
     println!();
 
@@ -119,8 +119,8 @@ fn main() {
         let ours = run_ours(&cli.model, &cli.prompt, cli.decode_tokens);
         ours_results.push(ours);
 
-        // Run llama.cpp
-        let llama = run_llama_cpp(
+        // Run reference
+        let llama = run_reference(
             &cli.llama_cli,
             &cli.model,
             &cli.prompt,
@@ -131,7 +131,7 @@ fn main() {
 
     // Average results
     let ours_avg = average_metrics(&ours_results, "infer_train");
-    let llama_avg = average_metrics(&llama_results, "llama.cpp");
+    let llama_avg = average_metrics(&llama_results, "reference");
 
     // Calculate ratio
     let ratio = ours_avg.ratio(&llama_avg);
@@ -140,7 +140,7 @@ fn main() {
     if cli.json {
         let result = ComparisonResult {
             ours: ours_avg.clone(),
-            llama_cpp: llama_avg.clone(),
+            reference: llama_avg.clone(),
             ratio,
         };
         println!("{}", serde_json::to_string_pretty(&result).unwrap());
@@ -228,7 +228,7 @@ fn run_ours(
     }
 }
 
-fn run_llama_cpp(
+fn run_reference(
     llama_cli: &str,
     model_path: &str,
     prompt: &str,
@@ -277,7 +277,7 @@ fn run_llama_cpp(
     let stderr = String::from_utf8_lossy(&output.stderr);
     let combined = format!("{}\n{}", stdout, stderr);
 
-    // Parse llama.cpp output for metrics
+    // Parse reference output for metrics
     // New format: "[ Prompt: X t/s | Generation: Y t/s ]"
     // Old format: "prompt eval time = 123.45 ms / 10 tokens"
 
@@ -357,7 +357,7 @@ fn run_llama_cpp(
     let memory_mb = 0.0;
 
     PerfMetrics {
-        name: "llama.cpp".to_string(),
+        name: "reference".to_string(),
         prefill_time_ms,
         prefill_tokens,
         prefill_tps,
@@ -448,7 +448,7 @@ fn print_comparison_table(
 
     println!(
         "{:20} {:>15} {:>15} {:>10}",
-        "Metric", "infer_train", "llama.cpp", "Ratio"
+        "Metric", "infer_train", "reference", "Ratio"
     );
     println!("{}", "-".repeat(65));
 
@@ -493,19 +493,19 @@ fn print_comparison_table(
     // Summary
     println!("=== Summary ===");
     if ratio.decode_ratio > 1.0 {
-        println!("Decode: {:.2}x faster than llama.cpp", ratio.decode_ratio);
+        println!("Decode: {:.2}x faster than reference", ratio.decode_ratio);
     } else {
         println!(
-            "Decode: {:.2}x slower than llama.cpp",
+            "Decode: {:.2}x slower than reference",
             1.0 / ratio.decode_ratio
         );
     }
 
     if ratio.prefill_ratio > 1.0 {
-        println!("Prefill: {:.2}x faster than llama.cpp", ratio.prefill_ratio);
+        println!("Prefill: {:.2}x faster than reference", ratio.prefill_ratio);
     } else {
         println!(
-            "Prefill: {:.2}x slower than llama.cpp",
+            "Prefill: {:.2}x slower than reference",
             1.0 / ratio.prefill_ratio
         );
     }

@@ -1,4 +1,4 @@
-// End-to-end comparison with llama.cpp
+// End-to-end comparison with reference
 // First, let's just run a simple embedding lookup and compare
 
 use infer_train::backend::arm::dequant::dequantize_q6_k_block;
@@ -68,8 +68,8 @@ fn main() {
         d * block.scales[0] as f32
     );
 
-    // Now let's verify the dequantization logic matches llama.cpp
-    // From llama.cpp:
+    // Now let's verify the dequantization logic matches reference
+    // From reference:
     // for (int j = 0; j < QK_K/128; ++j) {
     //     const uint8_t * ql = x[i].ql + j*64;
     //     const uint8_t * qh = x[i].qh + j*32;

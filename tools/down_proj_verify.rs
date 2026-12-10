@@ -82,7 +82,7 @@ fn main() {
     let time_original =
         start.elapsed().as_nanos() as f64 / iterations as f64 / 1_000_000.0;
 
-    // Test 2: Parallel quantize + mul_mat_q5_k_parallel_safe (optimized)
+    // Test 2: Parallel quantize + mul_mat_q5_k (optimized)
     let mut quant_buf2 =
         vec![
             BlockQ8_K { d: 0.0, qs: [0i8; 256], bsums: [0i16; 16] };
@@ -105,7 +105,7 @@ fn main() {
                 } as *const _ as *const u8,
             );
         }
-        let _ = gemm::mul_mat_q5_k_parallel_safe(
+        let _ = gemm::mul_mat_q5_k(
             &down_weight,
             0,
             &quant_buf2,
@@ -133,7 +133,7 @@ fn main() {
                 } as *const _ as *const u8,
             );
         }
-        let _ = gemm::mul_mat_q5_k_parallel_safe(
+        let _ = gemm::mul_mat_q5_k(
             &down_weight,
             0,
             &quant_buf2,

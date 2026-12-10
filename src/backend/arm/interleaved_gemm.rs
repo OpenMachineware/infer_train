@@ -11,7 +11,7 @@ use crate::types::{
 #[cfg(target_arch = "aarch64")]
 use std::arch::aarch64::*;
 
-/// Decode BlockQ5_Kx8 scales and mins (follows llama.cpp's decode_q_Kx8_6bit_scales)
+/// Decode BlockQ5_Kx8 scales and mins (follows reference's decode_q_Kx8_6bit_scales)
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
 unsafe fn decode_scales_mins(
@@ -138,13 +138,13 @@ unsafe fn gemm_q5_k_work_fn(task_idx: usize, _tid: usize, data: *const u8) {
         ];
 
         // Load bsums for each token from interleaved format
-        // BlockQ8_Kx4 bsums layout (llama.cpp NEON):
+        // BlockQ8_Kx4 bsums layout (reference NEON):
         // bsums[0..15] = token 0's 16 bsums
         // bsums[16..31] = token 1's 16 bsums
         // bsums[32..47] = token 2's 16 bsums
         // bsums[48..63] = token 3's 16 bsums
         // Apply vpaddq_s16 to pairwise add, converting 16 bsums to 8
-        // This matches llama.cpp's bsums preprocessing
+        // This matches reference's bsums preprocessing
         let bsums_ptr = q8.bsums.as_ptr();
         let bsums: [int16x8_t; 4] = [
             vpaddq_s16(
@@ -204,7 +204,7 @@ unsafe fn gemm_q5_k_work_fn(task_idx: usize, _tid: usize, data: *const u8) {
             let mut acc_hi: [int32x4_t; 8] = [vdupq_n_s32(0); 8];
 
             // Load q8 values for this subblock
-            // Following llama.cpp's NEON layout:
+            // Following reference's NEON layout:
             // q8_blk0 at sb*256 + 16*k (elements 0-127)
             // q8_blk1 at sb*256 + 16*k + 128 (elements 128-255)
             // With blck_size_interleave=4, each 16-byte block has:
@@ -411,7 +411,7 @@ pub unsafe fn gemm_q5_k_x8_q8_k_x4(
     let n_row_groups = n_tokens / 4;
     let n_col_groups = out_features / 8;
 
-    // Use coarser chunking: similar to llama.cpp's chunk_size strategy
+    // Use coarser chunking: similar to reference's chunk_size strategy
     let total_work = n_row_groups * n_col_groups;
     let target_chunks = n_threads * 4;
     let chunk_size = if total_work <= target_chunks {
@@ -454,7 +454,7 @@ pub fn gemm_q5_k_x8_q8_k_x4(
 }
 
 // ============================================================================
-// Q4_K Interleaved GEMM - follows llama.cpp's ggml_gemv_q4_K_8x4_q8_K
+// Q4_K Interleaved GEMM - follows reference's ggml_gemv_q4_K_8x4_q8_K
 // ============================================================================
 
 /// Work parameters for Q4_K interleaved GEMM
@@ -1013,7 +1013,7 @@ pub unsafe fn gemm_q4_k_x8_q8_k_x4(
     let n_row_groups = out_features / 8;
     let n_token_groups = n_tokens / 4;
 
-    // Use coarser chunking: similar to llama.cpp's chunk_size strategy
+    // Use coarser chunking: similar to reference's chunk_size strategy
     // Goal: ~n_threads * 4 chunks total, not fine-grained per-row/per-token tasks
     let total_work = n_row_groups * n_token_groups;
     let target_chunks = n_threads * 4;
@@ -1087,7 +1087,7 @@ unsafe fn gemm_q6_k_work_fn(task_idx: usize, _tid: usize, data: *const u8) {
     let row_start = token_group * 4;
     let col_start = row_group * 8;
 
-    // Based on llama.cpp's ggml_gemm_q6_K_8x4_q8_K
+    // Based on reference's ggml_gemm_q6_K_8x4_q8_K
     const NCOLS_INTERLEAVED: usize = 8;
     const Q8_K_BLOCKLEN: usize = 4;
     const COL_GROUPS: usize = NCOLS_INTERLEAVED / 4;
@@ -1389,9 +1389,9 @@ struct WorkParamsIQ4XS {
 }
 
 /// Work function for IQ4_XS interleaved GEMM
-/// SIMD-optimized following llama.cpp's pattern
+/// SIMD-optimized following reference's pattern
 ///
-/// Key insight from llama.cpp:
+/// Key insight from reference:
 /// - vdotq_laneq_s32(acc, w, a, lane) broadcasts a's bytes [lane*4, lane*4+3]
 /// - For Q8_Kx4 layout where bytes 0-3 = token 0's elements, lane 0 gives token 0's contribution
 /// - We need separate weight vectors for each column, then accumulate per token
@@ -1564,7 +1564,7 @@ unsafe fn gemm_iq4_xs_work_fn(task_idx: usize, _tid: usize, data: *const u8) {
 // ============================================================================
 
 /// Quantize 4 rows of float32 data into interleaved BlockQ8_Kx4 format
-/// Layout matches llama.cpp's ggml_quantize_mat_q8_K_4x4_generic
+/// Layout matches reference's ggml_quantize_mat_q8_K_4x4_generic
 ///
 /// Interleaving pattern (blck_size_interleave = 4):
 /// qs[0..3]   = row0[0..3]
@@ -1608,14 +1608,14 @@ pub fn quantize_rows_to_q8_kx4(rows: [&[f32]; 4], output: &mut [BlockQ8_Kx4]) {
         }
 
         // Interleave quantized values
-        // Pattern from llama.cpp:
+        // Pattern from reference:
         // src_id = (j % 16) / 4  (which row: 0-3)
         // src_offset = (j / 16) * 4 + (j % 4)  (position within that row)
         for j in 0..(QK_K * 4) {
             let src_id = (j % 16) / 4;
             let src_offset = (j / 16) * 4 + (j % 4);
             let val = rows[src_id][block_offset + src_offset];
-            // Use MIN(127, v) like llama.cpp
+            // Use MIN(127, v) like reference
             let v = (val * iscale[src_id]).round() as i32;
             block.qs[j] = v.min(127) as i8;
         }
@@ -1890,7 +1890,7 @@ struct WorkParamsQ4_0 {
 /// Q4_0 work function - process one token group (4 tokens) for one row group (4 columns)
 /// SIMD-optimized using NEON DOT and TBL
 ///
-/// Layout (following llama.cpp ggml_gemm_q4_0_4x4_q8_0_generic):
+/// Layout (following reference ggml_gemm_q4_0_4x4_q8_0_generic):
 /// - Q4_0 format: byte j has element j in low nibble, element j+16 in high nibble
 /// - Q4_0x4 with blocklen=4: qs[k * 16 + j * 4 + i] for k=0..3, j=0..3 (column), i=0..3
 /// - Q8_0x4 with blck_size_interleave=4:
@@ -2088,7 +2088,7 @@ struct WorkParamsQ4_0_8x8 {
 
 /// Q4_0 8x8 work function - process one token group (4 tokens) for one row group (8 columns)
 ///
-/// Layout (following llama.cpp ggml_gemm_q4_0_8x8_q8_0_generic):
+/// Layout (following reference ggml_gemm_q4_0_8x8_q8_0_generic):
 /// - Q4_0x8: 8 columns interleaved, blocklen=8
 ///   qs[k * 64 + j * 8 + i] where k=0..1, j=0..7, i=0..7
 /// - Q8_0x4: 4 tokens interleaved
@@ -2138,7 +2138,7 @@ unsafe fn gemm_q4_0_8x8_work_fn(task_idx: usize, _tid: usize, data: *const u8) {
             fp16_to_fp32(q8.d[3]),
         ];
 
-        // Process chunks following llama.cpp pattern
+        // Process chunks following reference pattern
         // Q4_0x8 with blocklen=8: end = QK4_0 * 4 / blocklen = 32 * 4 / 8 = 16
         // For each chunk k (0..1 for blocklen=8):
         //   Q4 chunk k contains bytes k*64 .. k*64+63
@@ -3462,7 +3462,7 @@ unsafe fn gemm_q6_k_8x8_work_fn(task_idx: usize, _tid: usize, data: *const u8) {
             fp16_to_fp32(q6.d[7]),
         ];
 
-        // Following llama.cpp's ggml_gemm_q6_K_NxM_q8_K_generic_impl
+        // Following reference's ggml_gemm_q6_K_NxM_q8_K_generic_impl
         for k in 0..(QK_K / (2 * BLOCKLEN)) {
             // 16 iterations
             let base_l =
@@ -4109,7 +4109,7 @@ unsafe fn gemm_q5_k_8x4_work_fn(task_idx: usize, _tid: usize, data: *const u8) {
         ];
 
         // Precompute bsums - layout: bsums_arr[subblock][row_data]
-        // Following llama.cpp's layout: bsums_arr[sb][row*2] and bsums_arr[sb][row*2+1]
+        // Following reference's layout: bsums_arr[sb][row*2] and bsums_arr[sb][row*2+1]
         let bsums: [int16x8_t; Q8_BLOCKLEN] = [
             vpaddq_s16(
                 vld1q_s16(q8.bsums.as_ptr().add(0)),
@@ -4154,7 +4154,7 @@ unsafe fn gemm_q5_k_8x4_work_fn(task_idx: usize, _tid: usize, data: *const u8) {
         ];
 
         // Load high bits for 5-bit values (2 column groups)
-        // Following llama.cpp's NEON implementation layout
+        // Following reference's NEON implementation layout
         let mut qh: [[uint8x16_t; 8]; 2] = [[vdupq_n_u8(0); 8]; 2];
         for c in 0..2 {
             for i in 0..8 {
@@ -4686,7 +4686,7 @@ unsafe fn gemm_q5_k_8x4_work_fn_chunked(
 }
 
 /// Q5_K 8x4 GEMM chunk function - single-threaded, processes a chunk of the matrix
-/// Follows llama.cpp's external parallelization pattern
+/// Follows reference's external parallelization pattern
 ///
 /// Parameters:
 /// - `weight`: Interleaved weight matrix (out_features/8 × nb blocks of BlockQ5_Kx8)
@@ -5145,7 +5145,7 @@ struct WorkParamsQ6K_8x4 {
 }
 
 /// Q6_K 8x4 GEMM work function (blocklen=4)
-/// Correctly implements Q6_K decoding following llama.cpp's ggml_gemm_q6_K_NxM_q8_K_generic_impl
+/// Correctly implements Q6_K decoding following reference's ggml_gemm_q6_K_NxM_q8_K_generic_impl
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
 unsafe fn gemm_q6_k_8x4_work_fn(task_idx: usize, _tid: usize, data: *const u8) {

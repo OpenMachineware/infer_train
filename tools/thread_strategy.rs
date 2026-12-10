@@ -52,7 +52,7 @@ fn main() {
     println!("Default chunk_size=16: nchunk0={}, nchunk1={}, total={}",
              nchunk0, nchunk1, nchunk0 * nchunk1);
 
-    // llama.cpp strategy
+    // reference strategy
     let nr0 = rows;
     let nr1 = batch;
     let (llama_nchunk0, llama_nchunk1) = if nchunk0 * nchunk1 < n_threads * 4 {
@@ -60,7 +60,7 @@ fn main() {
     } else {
         (nchunk0, nchunk1)
     };
-    println!("llama.cpp strategy: nchunk0={}, nchunk1={}, total={}",
+    println!("reference strategy: nchunk0={}, nchunk1={}, total={}",
              llama_nchunk0, llama_nchunk1, llama_nchunk0 * llama_nchunk1);
 
     let dr0 = (nr0 + llama_nchunk0 - 1) / llama_nchunk0;

@@ -18,7 +18,7 @@ struct Args {
 
 #[cfg(target_arch = "aarch64")]
 fn bench_gemv_q5_k(n_blocks: usize, n_rows: usize, reps: usize) -> f64 {
-    // Create weights (n_rows rows, each n_blocks blocks) - CONTIGUOUS memory like llama.cpp
+    // Create weights (n_rows rows, each n_blocks blocks) - CONTIGUOUS memory like reference
     let mut weights: Vec<BlockQ5_K> = Vec::with_capacity(n_rows * n_blocks);
     for row in 0..n_rows {
         for i in 0..n_blocks {
@@ -94,7 +94,7 @@ fn bench_gemv_q5_k(n_blocks: usize, n_rows: usize, reps: usize) -> f64 {
 
 #[cfg(target_arch = "aarch64")]
 fn bench_gemv_q4_k(n_blocks: usize, n_rows: usize, reps: usize) -> f64 {
-    // CONTIGUOUS memory like llama.cpp
+    // CONTIGUOUS memory like reference
     let mut weights: Vec<BlockQ4_K> = Vec::with_capacity(n_rows * n_blocks);
     for row in 0..n_rows {
         for i in 0..n_blocks {
@@ -161,7 +161,7 @@ fn bench_gemv_q4_k(n_blocks: usize, n_rows: usize, reps: usize) -> f64 {
 
 #[cfg(target_arch = "aarch64")]
 fn bench_gemv_q6_k(n_blocks: usize, n_rows: usize, reps: usize) -> f64 {
-    // CONTIGUOUS memory like llama.cpp
+    // CONTIGUOUS memory like reference
     let mut weights: Vec<BlockQ6_K> = Vec::with_capacity(n_rows * n_blocks);
     for row in 0..n_rows {
         for i in 0..n_blocks {

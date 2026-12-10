@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0-or-later
 // Copyright 2026 Jia Liu
 
-//! Compare our GEMV performance with llama.cpp's approach
+//! Compare our GEMV performance with reference's approach
 //! Focus on understanding the single-thread performance gap
 
 use std::time::Instant;
@@ -129,8 +129,8 @@ fn main() {
     println!("Estimated throughput: {:.1} tok/s", tokens_per_sec);
 
     println!();
-    println!("=== Comparison with llama.cpp ===");
-    println!("llama.cpp single thread: ~55 tok/s");
+    println!("=== Comparison with reference ===");
+    println!("reference single thread: ~55 tok/s");
     println!("Our estimate: {:.1} tok/s", tokens_per_sec);
     println!("Gap: {:.1}x slower", 55.0 / tokens_per_sec);
 

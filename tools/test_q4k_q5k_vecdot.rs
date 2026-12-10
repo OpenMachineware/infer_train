@@ -36,7 +36,7 @@ fn f16_to_f32(bits: u16) -> f32 {
     }
 }
 
-/// Reference implementation matching llama.cpp
+/// Reference implementation matching reference
 fn vec_dot_q4_k_q8_k_ref(
     x_qs: &[u8; 128],
     y_qs: &[i8; 256],
@@ -52,7 +52,7 @@ fn vec_dot_q4_k_q8_k_ref(
         std::ptr::copy_nonoverlapping(x_scales.as_ptr(), utmp.as_mut_ptr() as *mut u8, 12);
     }
 
-    // llama.cpp decoding
+    // reference decoding
     utmp[3] = ((utmp[2] >> 4) & KMASK2) | (((utmp[1] >> 6) & KMASK3) << 4);
     let uaux = utmp[1] & KMASK1;
     utmp[1] = (utmp[2] & KMASK2) | (((utmp[0] >> 6) & KMASK3) << 4);
@@ -254,12 +254,12 @@ fn main() {
     let test_bsums: [i16; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
     let test_mins: [u8; 8] = [10, 20, 30, 40, 50, 60, 70, 80];
 
-    // llama.cpp way: bsums[j] * mins[j/2]
+    // reference way: bsums[j] * mins[j/2]
     let mut sum_llama = 0i32;
     for j in 0..16 {
         sum_llama += test_bsums[j] as i32 * test_mins[j / 2] as i32;
     }
-    println!("llama.cpp bsums/mins: {}", sum_llama);
+    println!("reference bsums/mins: {}", sum_llama);
 
     // My way: vpaddq_s16 then multiply
     let q8sums: [i16; 8] = [

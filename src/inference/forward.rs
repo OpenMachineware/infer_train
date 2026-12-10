@@ -21,9 +21,14 @@ use crate::types::*;
 #[cfg(target_arch = "aarch64")]
 #[derive(Clone)]
 enum RepackedWeight {
+    // Q8_K-based formats (256 elements per block)
     Q4_K(Vec<BlockQ4_Kx8>),
     Q5_K(Vec<BlockQ5_Kx8>),
     Q6_K(Vec<BlockQ6_Kx8>),
+    IQ4_XS(Vec<BlockIQ4XSx8>),
+    // Q8_0-based formats (32 elements per block)
+    Q4_0(Vec<BlockQ4_0x4>),
+    IQ4_NL(Vec<BlockIQ4NLx8>),
 }
 
 // Timing macro for profiling (compile with --features profile)
@@ -819,7 +824,9 @@ impl ForwardExecutor {
         self.time_op("quantize_attn", t1.elapsed().as_micros() as u64);
 
         let in_features = match quant_format {
-            QuantFormat::Q8_0 => ((normed_len + QK8_0 - 1) / QK8_0) * QK8_0,
+            QuantFormat::Q8_0 | QuantFormat::Q8_0x4 => {
+                ((normed_len + QK8_0 - 1) / QK8_0) * QK8_0
+            }
             QuantFormat::Q8_K | QuantFormat::Q8_Kx4 => {
                 ((normed_len + QK_K - 1) / QK_K) * QK_K
             }
@@ -1058,7 +1065,9 @@ impl ForwardExecutor {
         self.time_op("quantize_ffn", t_ffn_quant.elapsed().as_micros() as u64);
 
         let ffn_in_features = match ffn_quant_format {
-            QuantFormat::Q8_0 => ((ffn_normed_len + QK8_0 - 1) / QK8_0) * QK8_0,
+            QuantFormat::Q8_0 | QuantFormat::Q8_0x4 => {
+                ((ffn_normed_len + QK8_0 - 1) / QK8_0) * QK8_0
+            }
             QuantFormat::Q8_K | QuantFormat::Q8_Kx4 => {
                 ((ffn_normed_len + QK_K - 1) / QK_K) * QK_K
             }
@@ -1820,7 +1829,7 @@ impl ForwardExecutor {
         let stride = tensor.strides.get(1).copied().unwrap_or(0) as usize;
 
         match quant_format {
-            QuantFormat::Q8_0 => linear::linear_q8_0(
+            QuantFormat::Q8_0 | QuantFormat::Q8_0x4 => linear::linear_q8_0(
                 &self.quant_buf.q8_0,
                 self.quant_buf.q8_0.len() * QK8_0,
                 weight_data,
@@ -1875,7 +1884,9 @@ impl ForwardExecutor {
             QuantFormat::Q8_K | QuantFormat::Q8_Kx4 => {
                 (in_features + QK_K - 1) / QK_K
             }
-            QuantFormat::Q8_0 => (in_features + QK8_0 - 1) / QK8_0,
+            QuantFormat::Q8_0 | QuantFormat::Q8_0x4 => {
+                (in_features + QK8_0 - 1) / QK8_0
+            }
             QuantFormat::None => return Err("No quantized input".into()),
         };
 
@@ -1916,7 +1927,7 @@ impl ForwardExecutor {
                             nb * std::mem::size_of::<crate::types::BlockQ5_K>()
                         }
                     },
-                    QuantFormat::Q8_0 => {
+                    QuantFormat::Q8_0 | QuantFormat::Q8_0x4 => {
                         nb * std::mem::size_of::<crate::types::BlockQ8_0>()
                     }
                     QuantFormat::None => {
@@ -1929,7 +1940,9 @@ impl ForwardExecutor {
                 QuantFormat::Q8_K | QuantFormat::Q8_Kx4 => {
                     self.quant_buf.q8_k.as_ptr() as *const u8
                 }
-                QuantFormat::Q8_0 => self.quant_buf.q8_0.as_ptr() as *const u8,
+                QuantFormat::Q8_0 | QuantFormat::Q8_0x4 => {
+                    self.quant_buf.q8_0.as_ptr() as *const u8
+                }
                 QuantFormat::None => return Err("No quantized input".into()),
             };
 
@@ -1986,16 +1999,18 @@ impl ForwardExecutor {
         let out_features = output.len() / n_tokens;
 
         match quant_format {
-            QuantFormat::Q8_0 => linear::linear_q8_0_batch(
-                &self.quant_buf_batch.q8_0,
-                weight_data,
-                stride,
-                output,
-                out_features,
-                in_features,
-                n_tokens,
-                self.n_threads_batch,
-            ),
+            QuantFormat::Q8_0 | QuantFormat::Q8_0x4 => {
+                linear::linear_q8_0_batch(
+                    &self.quant_buf_batch.q8_0,
+                    weight_data,
+                    stride,
+                    output,
+                    out_features,
+                    in_features,
+                    n_tokens,
+                    self.n_threads_batch,
+                )
+            }
             QuantFormat::Q8_K | QuantFormat::Q8_Kx4 => {
                 linear::linear_q8_k_batch(
                     &self.quant_buf_batch.q8_k,
@@ -2028,6 +2043,32 @@ impl ForwardExecutor {
             return Err("weight_names and outputs length mismatch".into());
         }
 
+        // Check if interleaved GEMM is applicable for Q8_0 format (Q4_0, IQ4_NL)
+        // Requirements: n_tokens % 4 == 0 and all out_features % 4 == 0
+        if quant_format == QuantFormat::Q8_0 && n_tokens % 4 == 0 {
+            let all_q8_0_supported =
+                weight_names.iter().all(|name| {
+                    if let Some(tensor) = self.model.get_tensor_meta(name) {
+                        matches!(
+                            tensor.quant_type,
+                            QuantType::Q4_0 | QuantType::IQ4_NL
+                        )
+                    } else {
+                        false
+                    }
+                }) && outputs.iter().all(|o| o.len() % n_tokens == 0)
+                    && outputs.iter().all(|o| (o.len() / n_tokens) % 4 == 0);
+
+            if all_q8_0_supported {
+                return self.linear_gemm_batch_interleaved_q8_0(
+                    in_features,
+                    n_tokens,
+                    weight_names,
+                    outputs,
+                );
+            }
+        }
+
         if quant_format != QuantFormat::Q8_K {
             // Fallback to sequential for other formats
             for (i, weight_name) in weight_names.iter().enumerate() {
@@ -2042,12 +2083,9 @@ impl ForwardExecutor {
             return Ok(());
         }
 
-        // Check if interleaved GEMM is applicable
+        // Check if interleaved GEMM is applicable for Q8_K format (Q4_K, Q5_K, Q6_K, IQ4_XS)
         // Requirements: n_tokens % 4 == 0 and all out_features % 8 == 0
-        // and all weight types are supported (Q4_K, Q5_K, Q6_K)
         // Performance: Interleaved GEMM is ~57% faster than standard GEMM
-        // Even sequential execution of interleaved GEMMs is faster than
-        // parallel execution of standard GEMMs due to memory bandwidth
         let can_use_interleaved = n_tokens % 4 == 0
             && outputs.iter().all(|o| o.len() % n_tokens == 0)
             && outputs.iter().all(|o| (o.len() / n_tokens) % 8 == 0);
@@ -2058,7 +2096,10 @@ impl ForwardExecutor {
                 if let Some(tensor) = self.model.get_tensor_meta(name) {
                     matches!(
                         tensor.quant_type,
-                        QuantType::Q4_K | QuantType::Q5_K | QuantType::Q6_K
+                        QuantType::Q4_K
+                            | QuantType::Q5_K
+                            | QuantType::Q6_K
+                            | QuantType::IQ4_XS
                     )
                 } else {
                     false
@@ -2192,6 +2233,132 @@ impl ForwardExecutor {
         Ok(())
     }
 
+    /// Interleaved GEMM path for Q4_0 and IQ4_NL weights (uses Q8_0 input format)
+    /// Requires: n_tokens % 4 == 0, out_features % 4 == 0
+    #[cfg(target_arch = "aarch64")]
+    fn linear_gemm_batch_interleaved_q8_0(
+        &self,
+        in_features: usize,
+        n_tokens: usize,
+        weight_names: &[&str],
+        outputs: &mut [&mut [f32]],
+    ) -> Result<(), String> {
+        use crate::backend::arm::interleaved_gemm::{
+            gemm_iq4_nl_x8_q8_0_x4, gemm_q4_0_4x4_q8_0,
+        };
+        use crate::backend::arm::repack::{
+            repack_input_q8_0, repack_weight_iq4_nl_x8, repack_weight_q4_0,
+        };
+        use crate::types::{BlockIQ4NL, BlockQ4_0};
+
+        let nb = in_features / QK8_0;
+        let q8_0_input = &self.quant_buf_batch.q8_0;
+
+        // Repack input to interleaved format (4 tokens per group)
+        let input_interleaved =
+            repack_input_q8_0(q8_0_input, n_tokens, in_features);
+
+        // Process each weight
+        for (i, weight_name) in weight_names.iter().enumerate() {
+            let tensor = self
+                .model
+                .get_tensor_meta(weight_name)
+                .ok_or(format!("Weight '{}' not found", weight_name))?;
+
+            let out_features = outputs[i].len() / n_tokens;
+            let quant_type = tensor.quant_type;
+
+            // Get or create repacked weight from cache
+            let key = format!(
+                "{}:{}:{}:q8_0",
+                weight_name, out_features, in_features
+            );
+            {
+                let mut cache = self.repacked_weights.borrow_mut();
+                if !cache.contains_key(&key) {
+                    let weight_data =
+                        self.model.get_tensor(weight_name).ok_or(format!(
+                            "Weight data '{}' not found",
+                            weight_name
+                        ))?;
+
+                    let repacked = match quant_type {
+                        QuantType::Q4_0 => {
+                            let weights: &[BlockQ4_0] = unsafe {
+                                std::slice::from_raw_parts(
+                                    weight_data.as_ptr() as *const BlockQ4_0,
+                                    out_features * nb,
+                                )
+                            };
+                            RepackedWeight::Q4_0(repack_weight_q4_0(
+                                weights,
+                                out_features,
+                                in_features,
+                            ))
+                        }
+                        QuantType::IQ4_NL => {
+                            let weights: &[BlockIQ4NL] = unsafe {
+                                std::slice::from_raw_parts(
+                                    weight_data.as_ptr() as *const BlockIQ4NL,
+                                    out_features * nb,
+                                )
+                            };
+                            RepackedWeight::IQ4_NL(repack_weight_iq4_nl_x8(
+                                weights,
+                                out_features,
+                                in_features,
+                            ))
+                        }
+                        _ => {
+                            return Err(format!(
+                                "Unsupported quant type {:?} for Q8_0 interleaved GEMM",
+                                quant_type
+                            ));
+                        }
+                    };
+                    cache.insert(key.clone(), repacked);
+                }
+            }
+
+            // Get cached repacked weight
+            let cache = self.repacked_weights.borrow();
+            let repacked = cache.get(&key).unwrap();
+
+            match (quant_type, repacked) {
+                (QuantType::Q4_0, RepackedWeight::Q4_0(weights)) => unsafe {
+                    gemm_q4_0_4x4_q8_0(
+                        weights,
+                        &input_interleaved,
+                        outputs[i],
+                        out_features,
+                        in_features,
+                        n_tokens,
+                        self.n_threads_batch,
+                    );
+                },
+                (QuantType::IQ4_NL, RepackedWeight::IQ4_NL(weights)) => unsafe {
+                    gemm_iq4_nl_x8_q8_0_x4(
+                        weights,
+                        &input_interleaved,
+                        outputs[i],
+                        out_features,
+                        in_features,
+                        n_tokens,
+                        self.n_threads_batch,
+                    );
+                },
+                _ => {
+                    return Err(format!(
+                        "Quant type mismatch for weight '{}'",
+                        weight_name
+                    ));
+                }
+            }
+        }
+
+        Ok(())
+    }
+
     /// Interleaved GEMM path for batch inference
     /// Requires: n_tokens % 4 == 0, out_features % 8 == 0
     #[cfg(target_arch = "aarch64")]
@@ -2203,13 +2370,14 @@ impl ForwardExecutor {
         outputs: &mut [&mut [f32]],
     ) -> Result<(), String> {
         use crate::backend::arm::interleaved_gemm::{
-            gemm_q4_k_x8_q8_k_x4, gemm_q5_k_x8_q8_k_x4, gemm_q6_k_8x4_q8_k_x4,
+            gemm_iq4_xs_x8_q8_k_x4, gemm_q4_k_x8_q8_k_x4, gemm_q5_k_x8_q8_k_x4,
+            gemm_q6_k_8x4_q8_k_x4,
         };
         use crate::backend::arm::repack::{
-            repack_input_q8_k, repack_weight_q4_k, repack_weight_q5_k,
-            repack_weight_q6_k,
+            repack_input_q8_k, repack_weight_iq4_xs, repack_weight_q4_k,
+            repack_weight_q5_k, repack_weight_q6_k,
         };
-        use crate::types::{BlockQ4_K, BlockQ5_K, BlockQ6_K};
+        use crate::types::{BlockIQ4XS, BlockQ4_K, BlockQ5_K, BlockQ6_K};
 
         let nb = in_features / QK_K;
         let q8_k_input = &self.quant_buf_batch.q8_k;
@@ -2280,6 +2448,19 @@ impl ForwardExecutor {
                                 in_features,
                             ))
                         }
+                        QuantType::IQ4_XS => {
+                            let weights: &[BlockIQ4XS] = unsafe {
+                                std::slice::from_raw_parts(
+                                    weight_data.as_ptr() as *const BlockIQ4XS,
+                                    out_features * nb,
+                                )
+                            };
+                            RepackedWeight::IQ4_XS(repack_weight_iq4_xs(
+                                weights,
+                                out_features,
+                                in_features,
+                            ))
+                        }
                         _ => {
                             return Err(format!(
                                 "Unsupported quant type {:?} for interleaved GEMM",
@@ -2320,6 +2501,17 @@ impl ForwardExecutor {
                 },
                 (QuantType::Q6_K, RepackedWeight::Q6_K(weights)) => unsafe {
                     gemm_q6_k_8x4_q8_k_x4(
+                        weights,
+                        &input_interleaved,
+                        outputs[i],
+                        out_features,
+                        in_features,
+                        n_tokens,
+                        self.n_threads_batch,
+                    );
+                },
+                (QuantType::IQ4_XS, RepackedWeight::IQ4_XS(weights)) => unsafe {
+                    gemm_iq4_xs_x8_q8_k_x4(
                         weights,
                         &input_interleaved,
                         outputs[i],

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0-or-later
 // Copyright 2026 Jia Liu
 
-// Universal operator test framework - llama.cpp version
+// Universal operator test framework - reference version
 // Build: make
 // Usage:
 //   1. View output: ./op_test_cpp --op rms_norm --verbose
@@ -124,7 +124,7 @@ void test_rms_norm(const Args& args) {
         }
     }
 
-    // Compute RMS norm manually (llama.cpp style)
+    // Compute RMS norm manually (reference style)
     float sum_sq = 0.0f;
     for (int i = 0; i < size; i++) {
         sum_sq += input[i] * input[i];
@@ -228,7 +228,7 @@ void test_silu(const Args& args) {
 // QK_K = 256 elements per K-quant block
 #define QK_K 256
 
-// Include the block definitions and vec_dot functions from llama.cpp
+// Include the block definitions and vec_dot functions from reference
 // These are in ggml-common.h and quants.c
 
 void test_quantize_q8_k(const Args& args) {
@@ -253,7 +253,7 @@ void test_quantize_q8_k(const Args& args) {
     int nb = 4;
     std::vector<uint8_t> output(nb * 292);
 
-    // Call llama.cpp's quantize function
+    // Call reference's quantize function
     // quantize_row_q8_K_ref(input.data(), output.data(), size);
 
     if (args.verbose) {
@@ -282,9 +282,9 @@ void test_vec_dot_q4_k(const Args& args) {
         printf("Input size: %d (%d blocks)\n", size, nb);
     }
 
-    // This would require linking with llama.cpp's quantization and vec_dot functions
+    // This would require linking with reference's quantization and vec_dot functions
     // For now, we just print a placeholder
-    printf("vec_dot Q4_K test not yet implemented - requires llama.cpp internal functions\n");
+    printf("vec_dot Q4_K test not yet implemented - requires reference internal functions\n");
 }
 
 void test_vec_dot_q5_k(const Args& args) {
@@ -354,7 +354,7 @@ void test_vec_dot_q6_k(const Args& args) {
         printf("Input size: %d (%d blocks)\n", size, nb);
     }
 
-    printf("vec_dot Q6_K test not yet implemented - requires llama.cpp internal functions\n");
+    printf("vec_dot Q6_K test not yet implemented - requires reference internal functions\n");
 }
 
 // Forward declaration

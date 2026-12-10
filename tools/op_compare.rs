@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0-or-later
 // Copyright 2026 Jia Liu
 
-// Operator comparison tool - compares our operators against llama.cpp
+// Operator comparison tool - compares our operators against reference
 //
 // Usage:
 //   op_compare --op rms_norm --size 1024 --bench 1000
@@ -9,7 +9,7 @@
 //
 // How it works:
 //   1. Generate identical test data to a temporary file
-//   2. Run op_test (Rust) and op_test_cpp (llama.cpp) with the same data
+//   2. Run op_test (Rust) and op_test_cpp (reference) with the same data
 //   3. Compare output correctness and performance
 
 use clap::Parser;
@@ -21,7 +21,7 @@ use std::time::Instant;
 #[derive(Parser)]
 #[command(name = "op_compare")]
 #[command(
-    about = "Operator comparison tool - compares our operators against llama.cpp"
+    about = "Operator comparison tool - compares our operators against reference"
 )]
 struct Cli {
     /// Operator name
@@ -79,8 +79,8 @@ fn main() {
     let our_output = run_test(&cli.our_bin, &cli, &data_file, false);
     let our_bench = run_test(&cli.our_bin, &cli, &data_file, true);
 
-    // Run llama.cpp implementation
-    println!("\n--- llama.cpp implementation ---");
+    // Run reference implementation
+    println!("\n--- reference implementation ---");
     let llama_output = run_test(&cli.llama_bin, &cli, &data_file, false);
     let llama_bench = run_test(&cli.llama_bin, &cli, &data_file, true);
 
@@ -151,8 +151,8 @@ fn run_test(bin: &str, cli: &Cli, data_file: &str, bench_mode: bool) -> String {
         args.push("-v".to_string());
     }
 
-    // Set library path for llama.cpp
-    let llama_lib_path = std::path::PathBuf::from("llama.cpp-1.0.0/build/bin");
+    // Set library path for reference
+    let llama_lib_path = std::path::PathBuf::from("reference-1.0.0/build/bin");
 
     let output = Command::new(bin)
         .args(&args)
@@ -197,7 +197,7 @@ fn compare_outputs(our: &str, llama: &str, verbose: bool) {
 
     if verbose {
         println!("Our output: {:?}", our_values);
-        println!("llama.cpp output: {:?}", llama_values);
+        println!("reference output: {:?}", llama_values);
     }
 
     // Compare values
@@ -298,7 +298,7 @@ fn compare_performance(our_output: &str, llama_output: &str) {
             println!("  ✗ Slowdown:  {:.2}x", speedup);
         }
 
-        // Target: every operator should be faster than llama.cpp
+        // Target: every operator should be faster than reference
         if speedup >= 1.0 {
             println!("  Target:  Yes (≥100%)");
         } else {

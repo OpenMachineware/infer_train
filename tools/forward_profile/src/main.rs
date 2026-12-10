@@ -32,11 +32,11 @@ struct Cli {
     #[arg(long, default_value = "5")]
     iterations: usize,
 
-    /// Thread count for decode (0 = auto, llama.cpp style adaptive)
+    /// Thread count for decode (0 = auto, reference style adaptive)
     #[arg(long, default_value = "0")]
     threads: usize,
 
-    /// Thread count for prefill (0 = auto, llama.cpp style adaptive)
+    /// Thread count for prefill (0 = auto, reference style adaptive)
     #[arg(long, default_value = "0")]
     threads_batch: usize,
 }
@@ -350,11 +350,11 @@ fn main() {
 
     // Target comparison
     println!("\n=== Target Comparison ===");
-    let target_tps = 200.0; // llama.cpp on M1
+    let target_tps = 200.0; // reference on M1
     let target_ms = 5.0;
     let gap = avg_decode_ms / target_ms;
     println!("Our decode: {:.1} t/s", 1000.0 / avg_decode_ms);
-    println!("Target (llama.cpp): {:.1} t/s", target_tps);
+    println!("Target (reference): {:.1} t/s", target_tps);
     println!("Gap: {:.1}x slower", gap);
 
     // Bottleneck identification

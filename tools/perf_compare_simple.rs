@@ -101,8 +101,8 @@ fn main() {
         avg_decode, decode_tps
     );
 
-    println!("\n=== Compare with llama.cpp ===");
-    println!("llama.cpp: prefill 473.59 t/s, decode 136.13 t/s");
+    println!("\n=== Compare with reference ===");
+    println!("reference: prefill 473.59 t/s, decode 136.13 t/s");
     println!(
         "Ratio: prefill {:.2}x, decode {:.2}x",
         prefill_tps / 473.59,

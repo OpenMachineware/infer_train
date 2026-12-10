@@ -91,8 +91,8 @@ pub fn linear_f32_with_buf(
                 );
             }
         }
-        QuantType::Q4_0 | QuantType::Q8_0 => {
-            // Q4_0/Q8_0 rarely used, fall back to allocating version
+        QuantType::Q4_0 | QuantType::IQ4_NL | QuantType::Q8_0 => {
+            // Q4_0/IQ4_NL/Q8_0 rarely used, fall back to allocating version
             return linear_f32(
                 input,
                 weight_data,
@@ -205,6 +205,23 @@ pub fn linear_f32(
                 );
             }
         }
+        QuantType::IQ4_NL => {
+            let nb = (in_features + QK4_0 - 1) / QK4_0;
+            let mut input_q80: Vec<BlockQ8_0> =
+                vec![BlockQ8_0 { d: 0, qs: [0; QK8_0] }; nb];
+            quant::quantize_q8_0(input, &mut input_q80);
+            unsafe {
+                gemv::gemv_iq4_nl_transposed(
+                    weight_data,
+                    weight_stride,
+                    &input_q80,
+                    output,
+                    out_features,
+                    in_features,
+                    n_threads,
+                );
+            }
+        }
         QuantType::Q8_0 => {
             let nb = (in_features + QK8_0 - 1) / QK8_0;
             let mut input_q80: Vec<BlockQ8_0> =
@@ -248,6 +265,17 @@ pub fn linear_q8_0(
     match weight_type {
         QuantType::Q4_0 => unsafe {
             gemv::gemv_q4_0_transposed(
+                weight_data,
+                weight_stride,
+                input,
+                output,
+                out_features,
+                in_features,
+                n_threads,
+            );
+        },
+        QuantType::IQ4_NL => unsafe {
+            gemv::gemv_iq4_nl_transposed(
                 weight_data,
                 weight_stride,
                 input,
@@ -582,7 +610,7 @@ pub fn linear_f32_batch(
                 _ => unreachable!(),
             }
         }
-        QuantType::Q4_0 | QuantType::Q8_0 => {
+        QuantType::Q4_0 | QuantType::IQ4_NL | QuantType::Q8_0 => {
             let nb_per_token = (in_features + QK8_0 - 1) / QK8_0;
             quant_buf_q8_0.resize(
                 n_tokens * nb_per_token,
@@ -646,16 +674,52 @@ pub fn linear_f32_batch(
                 }
             }
 
-            gemm::mul_mat_q4_0(
-                weight_data,
-                weight_stride,
-                quant_buf_q8_0,
-                output,
-                out_features,
-                in_features,
-                n_tokens,
-                n_threads,
-            )?;
+            match weight_type {
+                QuantType::Q4_0 => {
+                    gemm::mul_mat_q4_0(
+                        weight_data,
+                        weight_stride,
+                        quant_buf_q8_0,
+                        output,
+                        out_features,
+                        in_features,
+                        n_tokens,
+                        n_threads,
+                    )?;
+                }
+                QuantType::IQ4_NL => {
+                    gemm::mul_mat_iq4_nl(
+                        weight_data,
+                        weight_stride,
+                        quant_buf_q8_0,
+                        output,
+                        out_features,
+                        in_features,
+                        n_tokens,
+                        n_threads,
+                    )?;
+                }
+                QuantType::Q8_0 => {
+                    // Q8_0 weights - simple dot product
+                    for t in 0..n_tokens {
+                        let token_input = &quant_buf_q8_0
+                            [t * nb_per_token..(t + 1) * nb_per_token];
+                        for o in 0..out_features {
+                            let col_offset = o * weight_stride;
+                            let col_blocks: &[BlockQ8_0] = unsafe {
+                                std::slice::from_raw_parts(
+                                    weight_data.as_ptr().add(col_offset)
+                                        as *const BlockQ8_0,
+                                    nb_per_token,
+                                )
+                            };
+                            output[t * out_features + o] =
+                                vec_dot::vec_dot_q8_0(col_blocks, token_input);
+                        }
+                    }
+                }
+                _ => unreachable!(),
+            }
         }
         _ => {
             return Err(format!(

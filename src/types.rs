@@ -181,7 +181,7 @@ pub struct BlockQ6_Kx8 {
 /// Repacked Q8_K: 4 blocks interleaved (for interleaved GEMV)
 /// Size: 16 + 1024 + 128 = 1168 bytes (4 * 292)
 ///
-/// Layout (matching llama.cpp's block_q8_Kx4):
+/// Layout (matching reference's block_q8_Kx4):
 /// - d[4]: 4 scales (16 bytes)
 /// - qs[1024]: 4 blocks * 256 elements, interleaved by element
 ///   - qs[0] = row0[0], qs[1] = row1[0], qs[2] = row2[0], qs[3] = row3[0]

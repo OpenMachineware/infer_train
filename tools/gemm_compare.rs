@@ -3,9 +3,7 @@ use clap::Parser;
 use std::time::Instant;
 
 #[cfg(target_arch = "aarch64")]
-use infer_train::backend::arm::gemm::{
-    mul_mat_q5_k, mul_mat_q5_k_parallel_safe,
-};
+use infer_train::backend::arm::gemm::mul_mat_q5_k;
 #[cfg(target_arch = "aarch64")]
 use infer_train::types::{BlockQ8_K, QK_K};
 
@@ -106,7 +104,7 @@ fn main() {
     let mut output2 = vec![0.0f32; batch * rows];
 
     for _ in 0..3 {
-        mul_mat_q5_k_parallel_safe(
+        mul_mat_q5_k(
             &weight_data,
             0,
             &input,
@@ -122,7 +120,7 @@ fn main() {
     let mut total_us2 = 0u64;
     for _ in 0..iterations {
         let start = Instant::now();
-        mul_mat_q5_k_parallel_safe(
+        mul_mat_q5_k(
             &weight_data,
             0,
             &input,
@@ -140,7 +138,7 @@ fn main() {
     let gflops2 =
         (2.0 * rows as f64 * cols as f64 * batch as f64) / (avg_ms2 * 1e6);
 
-    println!("\nmul_mat_q5_k_parallel_safe:");
+    println!("\nmul_mat_q5_k:");
     println!("  Avg time: {:.2} ms", avg_ms2);
     println!("  Throughput: {:.2} GFLOPS", gflops2);
 

@@ -6,7 +6,7 @@
 #[cfg(target_arch = "aarch64")]
 use std::arch::aarch64::*;
 
-/// Fast NEON exp approximation (adapted from llama.cpp/ARM)
+/// Fast NEON exp approximation (adapted from reference/ARM)
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
 unsafe fn neon_expf(x: float32x4_t) -> float32x4_t {

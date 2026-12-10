@@ -2,7 +2,7 @@
 // Copyright 2026 Jia Liu
 
 //! CPU GEMV/GEMM算子性能对比工具
-//! 目标：每种量化格式每种尺寸都必须100%+超过llama.cpp
+//! 目标：每种量化格式每种尺寸都必须100%+超过reference
 //! 测量规范：同环境、同数据集、现场直测
 
 use std::hint::black_box;
@@ -714,7 +714,7 @@ unsafe fn bench_mul_mat_q4_0(
 
 fn main() {
     println!("=== CPU GEMV/GEMM 算子性能测试 ===");
-    println!("目标：每种格式每种尺寸都必须100%+超过llama.cpp");
+    println!("目标：每种格式每种尺寸都必须100%+超过reference");
     println!();
 
     // 检测线程数
@@ -859,16 +859,16 @@ fn main() {
     }
 
     println!();
-    println!("=== Part 4: 与llama.cpp对比分析 ===");
+    println!("=== Part 4: 与reference对比分析 ===");
     println!();
-    println!("llama.cpp vec_dot吞吐量 (4096元素, Q?_K×Q?_K格式):");
+    println!("reference vec_dot吞吐量 (4096元素, Q?_K×Q?_K格式):");
     println!("  Q4_K: 117.38 GB/s (~58.7 GFLOPS)");
     println!("  Q5_K: 95.37 GB/s (~47.7 GFLOPS)");
     println!("  Q6_K: 80.31 GB/s (~40.2 GFLOPS)");
     println!("  Q4_0: 89.76 GB/s (~44.9 GFLOPS)");
     println!("  Q8_0: 152.59 GB/s (~76.3 GFLOPS)");
     println!();
-    println!("注: llama.cpp benchmark使用Q?×Q?格式, 实际推理使用Q?×Q8格式");
+    println!("注: reference benchmark使用Q?×Q?格式, 实际推理使用Q?×Q8格式");
     println!("我们的测试使用正确的Q?×Q8格式");
     println!();
     println!("=== 完成 ===");

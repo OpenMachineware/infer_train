@@ -38,7 +38,7 @@ fn main() {
                 &mut quant_buf[t * nb_intermediate..(t + 1) * nb_intermediate],
             );
         }
-        let _ = gemm::mul_mat_q5_k_parallel_safe(
+        let _ = gemm::mul_mat_q5_k(
             &down_weight,
             0,
             &quant_buf,
@@ -66,7 +66,7 @@ fn main() {
         total_quant += start.elapsed().as_nanos() as f64 / 1_000_000.0;
 
         let start = Instant::now();
-        let _ = gemm::mul_mat_q5_k_parallel_safe(
+        let _ = gemm::mul_mat_q5_k(
             &down_weight,
             0,
             &quant_buf,

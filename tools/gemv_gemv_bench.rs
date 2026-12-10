@@ -1,5 +1,5 @@
 // Micro-benchmark for GEMV and GEMM operations
-// Compare our implementation with llama.cpp baseline
+// Compare our implementation with reference baseline
 
 use clap::Parser;
 use infer_train::backend::arm::gemm::mul_mat_q5_k;

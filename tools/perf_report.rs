@@ -133,12 +133,12 @@ fn main() {
     println!("Estimated GOPS: {:.2}", gops);
     println!();
 
-    // Compare with llama.cpp (measured ~55 tok/s single thread)
-    let llama_cpp_tps = 55.0;
+    // Compare with reference (measured ~55 tok/s single thread)
+    let reference_tps = 55.0;
     println!("=== Comparison ===");
-    println!("llama.cpp single thread: ~{:.0} tok/s", llama_cpp_tps);
+    println!("reference single thread: ~{:.0} tok/s", reference_tps);
     println!("Our estimate: {:.1} tok/s", tokens_per_sec);
-    println!("Ratio: {:.2}x", tokens_per_sec / llama_cpp_tps);
+    println!("Ratio: {:.2}x", tokens_per_sec / reference_tps);
     println!();
 
     // Bottleneck analysis

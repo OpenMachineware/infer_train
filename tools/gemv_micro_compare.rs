@@ -1,4 +1,4 @@
-// Direct GEMV comparison: our implementation vs llama.cpp style loop
+// Direct GEMV comparison: our implementation vs reference style loop
 // Eliminate measurement overhead
 
 use std::time::Instant;
@@ -104,12 +104,12 @@ fn main() {
     println!("Estimated vec_dot per row: {:.4} us", vec_dot_time);
     println!("Estimated vec_dot per row: {:.2} ns", vec_dot_time * 1000.0);
 
-    // 4. Expected vs llama.cpp
-    // llama.cpp: 147us for 4864 rows with K=896
+    // 4. Expected vs reference
+    // reference: 147us for 4864 rows with K=896
     // Expected vec_dot time: 147us / 4864 = 30.2 ns per row
     println!("\n--- Comparison ---");
     println!("Our GEMV: {:.2} us", full_gemv_us);
-    println!("llama.cpp GEMV: 147.0 us (reference)");
+    println!("reference GEMV: 147.0 us (reference)");
     println!("Difference: {:.1}%", (full_gemv_us - 147.0) / 147.0 * 100.0);
 
     // Prevent optimization

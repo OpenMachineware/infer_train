@@ -19,7 +19,7 @@ struct Args {
     #[arg(short, long)]
     op: Option<String>,
 
-    /// Read test data from file (used when comparing with llama.cpp)
+    /// Read test data from file (used when comparing with reference)
     #[arg(short, long)]
     data: Option<String>,
 
@@ -93,7 +93,7 @@ fn read_data_file(path: &str) -> TestData {
 }
 
 fn generate_input(size: usize, seed: u64) -> Vec<f32> {
-    // Use mt19937 to match llama.cpp's std::mt19937
+    // Use mt19937 to match reference's std::mt19937
     use rand::rngs::StdRng;
     use rand::{Rng, SeedableRng};
     let mut rng = StdRng::seed_from_u64(seed);

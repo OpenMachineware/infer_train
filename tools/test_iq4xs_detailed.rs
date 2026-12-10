@@ -28,8 +28,8 @@ fn f16_to_f32(bits: u16) -> f32 {
     }
 }
 
-/// llama.cpp exact implementation
-fn vec_dot_iq4_xs_llama_cpp(
+/// reference exact implementation
+fn vec_dot_iq4_xs_reference(
     x_qs: &[u8; 128],
     x_scales_l: &[u8; 4],
     x_scales_h: u16,
@@ -155,16 +155,16 @@ fn main() {
     let y_qs: [i8; 256] = [1i8; 256];
     let y_d = 1.0f32;
 
-    println!("=== llama.cpp implementation ===\n");
-    let llama_result = vec_dot_iq4_xs_llama_cpp(&x_qs, &x_scales_l, x_scales_h, x_d, &y_qs, y_d);
-    println!("\nFinal result: {}", llama_result);
+    println!("=== reference implementation ===\n");
+    let reference_result = vec_dot_iq4_xs_reference(&x_qs, &x_scales_l, x_scales_h, x_d, &y_qs, y_d);
+    println!("\nFinal result: {}", reference_result);
 
     println!("\n=== My implementation ===\n");
     let my_result = vec_dot_iq4_xs_my_impl(&x_qs, &x_scales_l, x_scales_h, x_d, &y_qs, y_d);
     println!("\nFinal result: {}", my_result);
 
     println!("\n=== Difference ===");
-    println!("llama.cpp: {}", llama_result);
+    println!("reference: {}", reference_result);
     println!("My impl:   {}", my_result);
-    println!("Diff: {}", llama_result - my_result);
+    println!("Diff: {}", reference_result - my_result);
 }

@@ -9,7 +9,7 @@ fn pack_q6_k_value(q6: u8) -> (u8, u8, u8) {
     // and low 4 bits of q6[i+128] in its high nibble
     // qh[i/2] holds high 2 bits for q6[i] and q6[i+1]
     //
-    // Actually, let's check the llama.cpp layout more carefully.
+    // Actually, let's check the reference layout more carefully.
     // From ggml-common.h:
     // uint8_t ql[QK_K/2];  // 128 bytes, low 4 bits for 256 values
     // uint8_t qh[QK_K/4];  // 64 bytes, high 2 bits for 256 values
@@ -18,7 +18,7 @@ fn pack_q6_k_value(q6: u8) -> (u8, u8, u8) {
     // Actually no, that doesn't add up: 128 bytes * 2 values/byte = 256 values, but
     // each value needs 4 bits, so 128 bytes = 256 * 4 bits / 8 = 128 values
     //
-    // Let me re-read the llama.cpp code for vec_dot_q6_k_q8_k.
+    // Let me re-read the reference code for vec_dot_q6_k_q8_k.
     // The actual packing is:
     // For each super-block of 256 values:
     // - ql has 128 bytes, each byte holds low 4 bits of 2 consecutive values
@@ -57,7 +57,7 @@ fn main() {
     // - high 2 bits = 2
     // So ql[i] & 0x0F = 0, and ((qh >> shift) & 0x03) = 2
     //
-    // From llama.cpp vec_dot:
+    // From reference vec_dot:
     // q6h_0 = (qh_bits.0 & 0x03) << 4  // first 16 values
     // q6h_1 = (qh_bits.1 & 0x03) << 4  // next 16 values
     // etc.

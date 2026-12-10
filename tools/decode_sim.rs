@@ -220,12 +220,12 @@ fn main() {
     let throughput = 1000.0 / (total_decode_time / 1000.0);
     println!("\nEstimated throughput: {:.1} tok/s", throughput);
 
-    // Compare with llama.cpp
-    let llama_cpp_tps = 55.0;
-    println!("\nllama.cpp single thread: ~{:.0} tok/s", llama_cpp_tps);
-    if throughput >= llama_cpp_tps {
-        println!("Ratio: {:.2}x faster", throughput / llama_cpp_tps);
+    // Compare with reference
+    let reference_tps = 55.0;
+    println!("\nreference single thread: ~{:.0} tok/s", reference_tps);
+    if throughput >= reference_tps {
+        println!("Ratio: {:.2}x faster", throughput / reference_tps);
     } else {
-        println!("Ratio: {:.2}x slower", llama_cpp_tps / throughput);
+        println!("Ratio: {:.2}x slower", reference_tps / throughput);
     }
 }
