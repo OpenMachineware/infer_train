@@ -466,9 +466,6 @@ path = "tests/compare_dequant.rs"
 name = "debug_iq4_nl"
 path = "tests/debug_iq4_nl.rs"
 [[bin]]
-name = "gemm_size_test"
-path = "/tmp/gemm_size_test.rs"
-[[bin]]
 name = "gate_up_exact"
 path = "tools/gate_up_exact.rs"
 [[bin]]
@@ -477,3 +474,7 @@ path = "tools/vecdot_perf.rs"
 [[bin]]
 name = "kernel_vs_prefill"
 path = "tools/kernel_vs_prefill.rs"
+
+[[bin]]
+name = "test_q4_0_iq4_nl_interleaved"
+path = "tests/test_q4_0_iq4_nl_interleaved.rs"
