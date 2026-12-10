@@ -7,7 +7,10 @@ use std::cell::RefCell;
 
 use crate::backend::arm::{
     activation::silu_f32_inplace,
-    flash_attn::{flash_attn_f32, flash_attn_multihead_causal_tiled},
+    flash_attn::{
+        flash_attn_f32, flash_attn_multihead_causal_tiled,
+        flash_attn_q8_0_optimized,
+    },
     linear, quant, rms_norm,
     rope::rope_f32_inplace,
 };
@@ -766,6 +769,9 @@ impl ForwardExecutor {
         // Clone weights to avoid borrow conflicts with timing
         let weights = self.layer_weights[layer_idx].clone();
 
+        // Get quant type for FFN (also used by attention internally)
+        let quant_type = self.get_weight_quant_type(&weights.ffn_gate);
+
         // Save hidden state before this layer (for debugging)
         let hidden_before =
             if self.debug_mode { Some(self.hidden_buf.clone()) } else { None };
@@ -780,231 +786,18 @@ impl ForwardExecutor {
         let normed_attn_debug =
             if self.debug_mode { Some(normed_attn.to_vec()) } else { None };
 
-        // Quantize input for projections
-        let quant_type = self.get_weight_quant_type(&weights.attn_q);
-        let normed_len = normed_attn.len();
-        let t1 = std::time::Instant::now();
-        let quant_format =
-            quantize_input_to(normed_attn, quant_type, &mut self.quant_buf)?;
-        self.time_op("quantize_attn", t1.elapsed().as_micros() as u64);
+        // Copy normed_attn to owned buffer to release arena borrow
+        let normed_attn_owned = normed_attn.to_vec();
 
-        let in_features = match quant_format {
-            QuantFormat::Q8_0 | QuantFormat::Q8_0x4 => {
-                ((normed_len + QK8_0 - 1) / QK8_0) * QK8_0
-            }
-            QuantFormat::Q8_K | QuantFormat::Q8_Kx4 => {
-                ((normed_len + QK_K - 1) / QK_K) * QK_K
-            }
-            QuantFormat::None => normed_len,
-        };
-
-        // QKV projections - batch execution with single sync
-        // Reduces thread pool sync overhead from 3 to 1
-        let q: &mut [f32] = self.arena.alloc_zeroed(n_heads * head_dim);
-        let k: &mut [f32] = self.arena.alloc_zeroed(n_kv_heads * head_dim);
-        let v: &mut [f32] = self.arena.alloc_zeroed(n_kv_heads * head_dim);
-
-        // Batch Q/K/V GEMV with single synchronization
-        let t2 = std::time::Instant::now();
-
-        self.linear_quantized_batch_graph(
-            quant_format,
-            in_features,
-            &[&weights.attn_q, &weights.attn_k, &weights.attn_v],
-            &mut [q, k, v],
-        )?;
-
-        self.time_op("gemv_qkv", t2.elapsed().as_micros() as u64);
-
-        // Save Q/K/V for debugging
-        let (q_debug, k_debug, v_debug) = if self.debug_mode {
-            (Some(q.to_vec()), Some(k.to_vec()), Some(v.to_vec()))
-        } else {
-            (None, None, None)
-        };
-
-        // Add Q/K/V bias if present
-        self.add_bias(q, &weights.attn_q_bias)?;
-        self.add_bias(k, &weights.attn_k_bias)?;
-        self.add_bias(v, &weights.attn_v_bias)?;
-
-        // Q/K norm (Qwen3 uses per-head RMS norm on Q and K)
-        // Check if Q/K norm weights exist by trying to get them
-        let has_qk_norm = self.model.get_tensor(&weights.attn_q_norm).is_some()
-            && self.model.get_tensor(&weights.attn_k_norm).is_some();
-
-        if self.debug_mode && layer_idx == 0 {
-            println!(
-                "DEBUG: has_qk_norm={}, q_norm_weight={}, k_norm_weight={}",
-                has_qk_norm, &weights.attn_q_norm, &weights.attn_k_norm
-            );
-        }
-
-        let t_qk_norm = std::time::Instant::now();
-        if has_qk_norm {
-            // Apply Q norm using temporary buffer for in-place operation
-            let q_tmp: &mut [f32] = self.arena.alloc_zeroed(n_heads * head_dim);
-            q_tmp.copy_from_slice(q);
-            self.qk_norm(q_tmp, &weights.attn_q_norm, n_heads, head_dim, q)?;
-
-            // Apply K norm using temporary buffer for in-place operation
-            let k_tmp: &mut [f32] =
-                self.arena.alloc_zeroed(n_kv_heads * head_dim);
-            k_tmp.copy_from_slice(k);
-            self.qk_norm(k_tmp, &weights.attn_k_norm, n_kv_heads, head_dim, k)?;
-        }
-        self.time_op("qk_norm", t_qk_norm.elapsed().as_micros() as u64);
-
-        // RoPE (after Q/K norm if present)
-        let t_rope = std::time::Instant::now();
-        rope_f32_inplace(
-            q,
-            self.seq_pos,
-            head_dim,
-            head_dim,
-            config.rope_freq_base,
-        );
-        rope_f32_inplace(
-            k,
-            self.seq_pos,
-            head_dim,
-            head_dim,
-            config.rope_freq_base,
-        );
-        self.time_op("rope", t_rope.elapsed().as_micros() as u64);
-
-        // Save Q/K normed for debugging (now it's just Q/K after RoPE)
-        let (q_normed_debug, k_normed_debug) = if self.debug_mode {
-            (Some(q.to_vec()), Some(k.to_vec()))
-        } else {
-            (None, None)
-        };
-
-        // KV cache update (k is already RoPE'd)
-        let t_kv = std::time::Instant::now();
-        let kv_head_offset = self.seq_pos * head_dim;
-        let nb_per_pos =
-            (head_dim + crate::types::QK8_0 - 1) / crate::types::QK8_0;
-
-        for h in 0..n_kv_heads {
-            let src_offset = h * head_dim;
-            let dst_offset = h * self.kv_capacity * head_dim + kv_head_offset;
-
-            // FP32 cache update (only if not using quantized KV)
-            if !self.use_quant_kv {
-                self.kv_cache_k[layer_idx][dst_offset..dst_offset + head_dim]
-                    .copy_from_slice(&k[src_offset..src_offset + head_dim]);
-                self.kv_cache_v[layer_idx][dst_offset..dst_offset + head_dim]
-                    .copy_from_slice(&v[src_offset..src_offset + head_dim]);
-            }
-
-            // Quantized KV cache update (Q8_0)
-            if self.use_quant_kv {
-                let q8_offset = h * self.kv_capacity * nb_per_pos
-                    + self.seq_pos * nb_per_pos;
-
-                // Quantize K
-                crate::backend::arm::quant::quantize_q8_0(
-                    &k[src_offset..src_offset + head_dim],
-                    &mut self.kv_cache_k_q8[layer_idx]
-                        [q8_offset..q8_offset + nb_per_pos],
-                );
-
-                // Quantize V
-                crate::backend::arm::quant::quantize_q8_0(
-                    &v[src_offset..src_offset + head_dim],
-                    &mut self.kv_cache_v_q8[layer_idx]
-                        [q8_offset..q8_offset + nb_per_pos],
-                );
-            }
-        }
-        self.time_op("kv_update", t_kv.elapsed().as_micros() as u64);
-
-        // Flash attention (q is already RoPE'd)
+        // Forward attention (Q/K/V projection, RoPE, KV cache, flash attention, output projection)
         let t_attn = std::time::Instant::now();
-        let attn_output: &mut [f32] =
-            self.arena.alloc_zeroed(n_heads * head_dim);
-
-        if self.use_quant_kv {
-            // Use quantized KV cache with optimized attention (thread-local buffers)
-            use crate::backend::arm::flash_attn::flash_attn_q8_0_optimized;
-
-            for h in 0..n_heads {
-                let kv_head_idx = h * n_kv_heads / n_heads;
-                let q8_offset = kv_head_idx * self.kv_capacity * nb_per_pos;
-
-                flash_attn_q8_0_optimized(
-                    &q[h * head_dim..(h + 1) * head_dim],
-                    &self.kv_cache_k_q8[layer_idx][q8_offset
-                        ..q8_offset + (self.seq_pos + 1) * nb_per_pos],
-                    &self.kv_cache_v_q8[layer_idx][q8_offset
-                        ..q8_offset + (self.seq_pos + 1) * nb_per_pos],
-                    self.seq_pos + 1,
-                    head_dim,
-                    &mut attn_output[h * head_dim..(h + 1) * head_dim],
-                    1.0 / (head_dim as f32).sqrt(),
-                );
-            }
-        } else {
-            // Use FP32 KV cache
-            for h in 0..n_heads {
-                let kv_head_idx = h * n_kv_heads / n_heads;
-                let k_cache = &self.kv_cache_k[layer_idx]
-                    [kv_head_idx * self.kv_capacity * head_dim..];
-                let v_cache = &self.kv_cache_v[layer_idx]
-                    [kv_head_idx * self.kv_capacity * head_dim..];
-
-                flash_attn_f32(
-                    &q[h * head_dim..(h + 1) * head_dim],
-                    &k_cache[..(self.seq_pos + 1) * head_dim],
-                    &v_cache[..(self.seq_pos + 1) * head_dim],
-                    None,
-                    &mut attn_output[h * head_dim..(h + 1) * head_dim],
-                    head_dim,
-                    self.seq_pos + 1,
-                    1.0 / (head_dim as f32).sqrt(),
-                );
-            }
-        }
-        self.time_op("flash_attn", t_attn.elapsed().as_micros() as u64);
-
-        // Save attention output for debugging
-        let attn_output_debug =
-            if self.debug_mode { Some(attn_output.to_vec()) } else { None };
-
-        // Output projection with pre-allocated quantization buffer
-        let t_o = std::time::Instant::now();
-        let attn_out: &mut [f32] = self.arena.alloc_zeroed(hidden_size);
-
-        // Inline linear_with_quant_buf to avoid double borrow issue
-        {
-            let tensor =
-                self.model.get_tensor_meta(&weights.attn_output).ok_or_else(
-                    || format!("Weight '{}' not found", &weights.attn_output),
-                )?;
-            let weight_data = self
-                .model
-                .get_tensor(&weights.attn_output)
-                .ok_or_else(|| {
-                    format!("Weight data '{}' not found", &weights.attn_output)
-                })?;
-            let stride = tensor.strides.get(1).copied().unwrap_or(0) as usize;
-
-            linear::linear_f32_with_buf(
-                attn_output,
-                weight_data,
-                tensor.quant_type,
-                stride,
-                attn_out,
-                self.n_threads,
-                &mut self.attn_output_q8k,
-            )?;
-        }
-        self.time_op("gemv_o", t_o.elapsed().as_micros() as u64);
+        let attn_out =
+            self.forward_attention(&normed_attn_owned, &weights, layer_idx)?;
+        self.time_op("attention", t_attn.elapsed().as_micros() as u64);
 
         // Save attn_out for debugging
         let attn_out_debug =
-            if self.debug_mode { Some(attn_out.to_vec()) } else { None };
+            if self.debug_mode { Some(attn_out.clone()) } else { None };
 
         // Residual
         for i in 0..hidden_size {
@@ -1143,12 +936,12 @@ impl ForwardExecutor {
                 hidden_before: hidden_before.unwrap(),
                 hidden_after: self.hidden_buf.clone(),
                 normed_attn: normed_attn_debug.unwrap(),
-                q: q_debug.unwrap(),
-                k: k_debug.unwrap(),
-                v: v_debug.unwrap(),
-                q_normed: q_normed_debug.unwrap(),
-                k_normed: k_normed_debug.unwrap(),
-                attn_output: attn_output_debug.unwrap(),
+                q: vec![],           // Not available after refactoring
+                k: vec![],           // Not available after refactoring
+                v: vec![],           // Not available after refactoring
+                q_normed: vec![],    // Not available after refactoring
+                k_normed: vec![],    // Not available after refactoring
+                attn_output: vec![], // Not available after refactoring
                 attn_out: attn_out_debug.unwrap(),
                 normed_ffn: normed_ffn_debug.unwrap(),
                 gate: gate_before_silu.unwrap(),
@@ -1570,6 +1363,200 @@ impl ForwardExecutor {
         self.batch_ffn_out = batch_ffn_out;
 
         Ok(())
+    }
+
+    /// Forward pass for standard attention (single token decode)
+    ///
+    /// Handles: Q/K/V projection, Q/K norm, RoPE, KV cache update,
+    /// flash attention, output projection
+    ///
+    /// Returns attention output [hidden_size] (before residual add)
+    fn forward_attention(
+        &mut self,
+        normed_attn: &[f32],
+        weights: &LayerWeightNames,
+        layer_idx: usize,
+    ) -> Result<Vec<f32>, String> {
+        let config = self.model.config().clone();
+        let n_heads = config.n_heads;
+        let n_kv_heads = config.n_kv_heads;
+        let head_dim = config.head_dim();
+        let hidden_size = config.hidden_size;
+
+        // Quantize input for projections
+        let quant_type = self.get_weight_quant_type(&weights.attn_q);
+        let normed_len = normed_attn.len();
+        let quant_format =
+            quantize_input_to(normed_attn, quant_type, &mut self.quant_buf)?;
+
+        let in_features = match quant_format {
+            QuantFormat::Q8_0 | QuantFormat::Q8_0x4 => {
+                ((normed_len + QK8_0 - 1) / QK8_0) * QK8_0
+            }
+            QuantFormat::Q8_K | QuantFormat::Q8_Kx4 => {
+                ((normed_len + QK_K - 1) / QK_K) * QK_K
+            }
+            QuantFormat::None => normed_len,
+        };
+
+        // Allocate Q/K/V
+        let mut q = vec![0.0f32; n_heads * head_dim];
+        let mut k = vec![0.0f32; n_kv_heads * head_dim];
+        let mut v = vec![0.0f32; n_kv_heads * head_dim];
+
+        // Batch Q/K/V GEMV
+        self.linear_quantized_batch_graph(
+            quant_format,
+            in_features,
+            &[&weights.attn_q, &weights.attn_k, &weights.attn_v],
+            &mut [&mut q, &mut k, &mut v],
+        )?;
+
+        // Add Q/K/V bias if present
+        self.add_bias(&mut q, &weights.attn_q_bias)?;
+        self.add_bias(&mut k, &weights.attn_k_bias)?;
+        self.add_bias(&mut v, &weights.attn_v_bias)?;
+
+        // Q/K norm (optional)
+        let has_qk_norm = self.model.get_tensor(&weights.attn_q_norm).is_some()
+            && self.model.get_tensor(&weights.attn_k_norm).is_some();
+
+        if has_qk_norm {
+            let mut q_tmp = vec![0.0f32; n_heads * head_dim];
+            q_tmp.copy_from_slice(&q);
+            self.qk_norm(
+                &q_tmp,
+                &weights.attn_q_norm,
+                n_heads,
+                head_dim,
+                &mut q,
+            )?;
+
+            let mut k_tmp = vec![0.0f32; n_kv_heads * head_dim];
+            k_tmp.copy_from_slice(&k);
+            self.qk_norm(
+                &k_tmp,
+                &weights.attn_k_norm,
+                n_kv_heads,
+                head_dim,
+                &mut k,
+            )?;
+        }
+
+        // RoPE
+        rope_f32_inplace(
+            &mut q,
+            self.seq_pos,
+            head_dim,
+            head_dim,
+            config.rope_freq_base,
+        );
+        rope_f32_inplace(
+            &mut k,
+            self.seq_pos,
+            head_dim,
+            head_dim,
+            config.rope_freq_base,
+        );
+
+        // KV cache update
+        let kv_head_offset = self.seq_pos * head_dim;
+        let nb_per_pos = (head_dim + QK8_0 - 1) / QK8_0;
+
+        for h in 0..n_kv_heads {
+            let src_offset = h * head_dim;
+            let dst_offset = h * self.kv_capacity * head_dim + kv_head_offset;
+
+            if !self.use_quant_kv {
+                self.kv_cache_k[layer_idx][dst_offset..dst_offset + head_dim]
+                    .copy_from_slice(&k[src_offset..src_offset + head_dim]);
+                self.kv_cache_v[layer_idx][dst_offset..dst_offset + head_dim]
+                    .copy_from_slice(&v[src_offset..src_offset + head_dim]);
+            }
+
+            if self.use_quant_kv {
+                let q8_offset = h * self.kv_capacity * nb_per_pos
+                    + self.seq_pos * nb_per_pos;
+
+                crate::backend::arm::quant::quantize_q8_0(
+                    &k[src_offset..src_offset + head_dim],
+                    &mut self.kv_cache_k_q8[layer_idx]
+                        [q8_offset..q8_offset + nb_per_pos],
+                );
+
+                crate::backend::arm::quant::quantize_q8_0(
+                    &v[src_offset..src_offset + head_dim],
+                    &mut self.kv_cache_v_q8[layer_idx]
+                        [q8_offset..q8_offset + nb_per_pos],
+                );
+            }
+        }
+
+        // Flash attention
+        let mut attn_output = vec![0.0f32; n_heads * head_dim];
+
+        if self.use_quant_kv {
+            for h in 0..n_heads {
+                let kv_head_idx = h * n_kv_heads / n_heads;
+                let q8_offset = kv_head_idx * self.kv_capacity * nb_per_pos;
+
+                flash_attn_q8_0_optimized(
+                    &q[h * head_dim..(h + 1) * head_dim],
+                    &self.kv_cache_k_q8[layer_idx][q8_offset
+                        ..q8_offset + (self.seq_pos + 1) * nb_per_pos],
+                    &self.kv_cache_v_q8[layer_idx][q8_offset
+                        ..q8_offset + (self.seq_pos + 1) * nb_per_pos],
+                    self.seq_pos + 1,
+                    head_dim,
+                    &mut attn_output[h * head_dim..(h + 1) * head_dim],
+                    1.0 / (head_dim as f32).sqrt(),
+                );
+            }
+        } else {
+            for h in 0..n_heads {
+                let kv_head_idx = h * n_kv_heads / n_heads;
+                let k_cache = &self.kv_cache_k[layer_idx]
+                    [kv_head_idx * self.kv_capacity * head_dim..];
+                let v_cache = &self.kv_cache_v[layer_idx]
+                    [kv_head_idx * self.kv_capacity * head_dim..];
+
+                flash_attn_f32(
+                    &q[h * head_dim..(h + 1) * head_dim],
+                    &k_cache[..(self.seq_pos + 1) * head_dim],
+                    &v_cache[..(self.seq_pos + 1) * head_dim],
+                    None,
+                    &mut attn_output[h * head_dim..(h + 1) * head_dim],
+                    head_dim,
+                    self.seq_pos + 1,
+                    1.0 / (head_dim as f32).sqrt(),
+                );
+            }
+        }
+
+        // Output projection
+        let mut attn_out = vec![0.0f32; hidden_size];
+
+        let tensor =
+            self.model.get_tensor_meta(&weights.attn_output).ok_or_else(
+                || format!("Weight '{}' not found", &weights.attn_output),
+            )?;
+        let weight_data =
+            self.model.get_tensor(&weights.attn_output).ok_or_else(|| {
+                format!("Weight data '{}' not found", &weights.attn_output)
+            })?;
+        let stride = tensor.strides.get(1).copied().unwrap_or(0) as usize;
+
+        linear::linear_f32_with_buf(
+            &attn_output,
+            weight_data,
+            tensor.quant_type,
+            stride,
+            &mut attn_out,
+            self.n_threads,
+            &mut self.attn_output_q8k,
+        )?;
+
+        Ok(attn_out)
     }
 
     fn rms_norm(
