@@ -1,4 +1,4 @@
-// Verify BlockQ5_K memory layout matches llama.cpp
+// Verify BlockQ5_K memory layout matches reference
 use infer_train::types::BlockQ5_K;
 
 fn main() {
@@ -45,7 +45,7 @@ fn main() {
         std::mem::size_of_val(&test_block.qs)
     );
 
-    // According to llama.cpp (ggml-common.h), the layout should be:
+    // According to reference (ggml-common.h), the layout should be:
     // offset 0: d (ggml_half, 2 bytes)
     // offset 2: dmin (ggml_half, 2 bytes)
     // offset 4: scales (12 bytes)
@@ -53,7 +53,7 @@ fn main() {
     // offset 48: qs (128 bytes)
     // Total: 2 + 2 + 12 + 32 + 128 = 176 bytes
 
-    println!("\nExpected layout (llama.cpp):");
+    println!("\nExpected layout (reference):");
     println!("  d: offset 0 (2 bytes)");
     println!("  dmin: offset 2 (2 bytes)");
     println!("  scales: offset 4 (12 bytes)");
@@ -68,8 +68,8 @@ fn main() {
     println!("  qs: offset {}", qs_offset);
 
     if d_offset == 0 && dmin_offset == 2 && scales_offset == 4 {
-        println!("\n✓ Layout matches llama.cpp");
+        println!("\n✓ Layout matches reference");
     } else {
-        println!("\n✗ Layout DOES NOT MATCH llama.cpp!");
+        println!("\n✗ Layout DOES NOT MATCH reference!");
     }
 }

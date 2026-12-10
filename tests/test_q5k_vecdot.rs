@@ -44,7 +44,7 @@ fn main() {
     // Each scale/min is 6 bits, packed into 12 bytes
     // For scale = 1 and min = 0 for all blocks
 
-    // Actually, let me check the Q5_K scales encoding from llama.cpp
+    // Actually, let me check the Q5_K scales encoding from reference
     // From q5_k header: scales are quantized with 6 bits
     // The encoding is complex, let's just set all to 0 for now
 

@@ -1,4 +1,4 @@
-// Compare embedding between Rust and llama.cpp
+// Compare embedding between Rust and reference
 // Run: cargo test compare_embedding -- --nocapture
 
 use infer_train::backend::arm::dequant::dequant_q6_k;
@@ -135,8 +135,8 @@ fn compare_embedding() {
         println!("  First 10: {:?}", &emb3[..10]);
     }
 
-    // Expected values from llama.cpp
-    println!("\n=== Expected from llama.cpp (token 9707) ===");
+    // Expected values from reference
+    println!("\n=== Expected from reference (token 9707) ===");
     println!("  min=-55.761356, max=20.930227, mean=-0.213288");
     println!(
         "  First 10: [3.835133, -45.577694, 0.406099, 6.475123, -0.387823, -34.038582, -11.949910, -55.761356, 0.749737, 8.917984]"
