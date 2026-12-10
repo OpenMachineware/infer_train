@@ -129,16 +129,16 @@ pub struct ForwardExecutor {
     pub kv_cache_v: Vec<Vec<f32>>,
     /// Quantized KV cache: [layer][position][block] in Q8_0 format
     /// Each layer has separate K and V caches
-    kv_cache_k_q8: Vec<Vec<crate::types::BlockQ8_0>>,
-    kv_cache_v_q8: Vec<Vec<crate::types::BlockQ8_0>>,
+    pub(crate) kv_cache_k_q8: Vec<Vec<crate::types::BlockQ8_0>>,
+    pub(crate) kv_cache_v_q8: Vec<Vec<crate::types::BlockQ8_0>>,
     /// Whether to use quantized KV cache
-    use_quant_kv: bool,
-    kv_capacity: usize,
+    pub(crate) use_quant_kv: bool,
+    pub(crate) kv_capacity: usize,
     pub seq_pos: usize,
-    quant_buf: QuantizedInput,
+    pub(crate) quant_buf: QuantizedInput,
     /// Batch quantized input buffer for prefill
     quant_buf_batch: QuantizedInputBatch,
-    arena: crate::memory::ComputeArena,
+    pub(crate) arena: crate::memory::ComputeArena,
     hidden_buf: Vec<f32>,
     /// Batch hidden buffer for prefill: [n_tokens * hidden_size]
     hidden_buf_batch: Vec<f32>,
@@ -172,7 +172,7 @@ pub struct ForwardExecutor {
     /// Reusable GraphExecutor for barrier-synchronized GEMV (avoids per-call allocation)
     graph_executor: crate::backend::thread_pool::GraphExecutor,
     /// Pre-allocated quantization buffer for attention output (output projection)
-    attn_output_q8k: Vec<BlockQ8_K>,
+    pub(crate) attn_output_q8k: Vec<BlockQ8_K>,
     /// Pre-allocated quantization buffer for gate (down projection)
     gate_q8k: Vec<BlockQ8_K>,
     /// Layer execution context for batch GEMV
@@ -1619,7 +1619,7 @@ impl ForwardExecutor {
         )
     }
 
-    fn qk_norm(
+    pub(crate) fn qk_norm(
         &self,
         input: &[f32],
         weight_name: &str,
@@ -1681,7 +1681,7 @@ impl ForwardExecutor {
     }
 
     /// Add bias to output if bias tensor exists
-    fn add_bias(
+    pub(crate) fn add_bias(
         &self,
         output: &mut [f32],
         bias_name: &str,
@@ -1834,7 +1834,7 @@ impl ForwardExecutor {
 
     /// Execute multiple GEMV operations with single synchronization
     /// Reduces thread pool sync overhead from N to 1
-    fn linear_quantized_batch_graph(
+    pub(crate) fn linear_quantized_batch_graph(
         &self,
         quant_format: QuantFormat,
         in_features: usize,
@@ -2549,7 +2549,7 @@ impl ForwardExecutor {
 }
 
 impl ForwardExecutor {
-    fn get_weight_quant_type(&self, weight_name: &str) -> QuantType {
+    pub(crate) fn get_weight_quant_type(&self, weight_name: &str) -> QuantType {
         self.model
             .get_tensor_meta(weight_name)
             .map(|t| t.quant_type)
