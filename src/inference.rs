@@ -3,6 +3,7 @@
 
 // Inference engine
 
+pub mod attention;
 pub mod debug;
 pub mod decode_graph;
 pub mod engine;
