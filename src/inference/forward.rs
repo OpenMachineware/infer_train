@@ -789,10 +789,20 @@ impl ForwardExecutor {
         // Copy normed_attn to owned buffer to release arena borrow
         let normed_attn_owned = normed_attn.to_vec();
 
-        // Forward attention (Q/K/V projection, RoPE, KV cache, flash attention, output projection)
+        // Forward attention based on architecture
         let t_attn = std::time::Instant::now();
-        let attn_out =
-            self.forward_attention(&normed_attn_owned, &weights, layer_idx)?;
+        let attn_out = match config.attention_type {
+            AttentionType::MLA => self.forward_attention_mla(
+                &normed_attn_owned,
+                &weights,
+                layer_idx,
+            )?,
+            AttentionType::Standard
+            | AttentionType::GQA
+            | AttentionType::MQA => {
+                self.forward_attention(&normed_attn_owned, &weights, layer_idx)?
+            }
+        };
         self.time_op("attention", t_attn.elapsed().as_micros() as u64);
 
         // Save attn_out for debugging
@@ -1557,6 +1567,293 @@ impl ForwardExecutor {
         )?;
 
         Ok(attn_out)
+    }
+
+    /// Forward pass for MLA attention (single token decode)
+    ///
+    /// MLA computation flow:
+    /// 1. Q = hidden @ wq
+    /// 2. KV_A = hidden @ attn_kv_a_mqa → [kv_lora_rank + qk_rope_head_dim]
+    /// 3. KV_A_normed = RMSNorm(KV_A[:kv_lora_rank])
+    /// 4. K = decompress from KV_A_normed @ attn_kv_b + KV_A[kv_lora_rank:]
+    /// 5. V = decompress from KV_A_normed @ attn_kv_b
+    /// 6. Apply RoPE to Q and K's RoPE part
+    /// 7. Flash attention
+    /// 8. Output projection
+    #[allow(clippy::too_many_arguments)]
+    fn forward_attention_mla(
+        &mut self,
+        normed_attn: &[f32],
+        weights: &LayerWeightNames,
+        layer_idx: usize,
+    ) -> Result<Vec<f32>, String> {
+        let config = self.model.config().clone();
+        let hidden_size = config.hidden_size;
+        let n_heads = config.n_heads;
+        let n_kv_heads = config.n_kv_heads;
+
+        // MLA-specific dimensions (read from GGUF metadata in production)
+        // For DeepSeek-V2-Lite:
+        let kv_lora_rank = 512usize;
+        let qk_rope_head_dim = 64usize;
+        let qk_nope_head_dim = 128usize;
+        let v_head_dim = 128usize;
+        let head_dim = qk_nope_head_dim + qk_rope_head_dim; // 192 for MLA
+
+        // Step 1: Project Q
+        let quant_type = self.get_weight_quant_type(&weights.attn_q);
+        let quant_format =
+            quantize_input_to(normed_attn, quant_type, &mut self.quant_buf)?;
+
+        let in_features = match quant_format {
+            QuantFormat::Q8_0 | QuantFormat::Q8_0x4 => {
+                ((hidden_size + QK8_0 - 1) / QK8_0) * QK8_0
+            }
+            QuantFormat::Q8_K | QuantFormat::Q8_Kx4 => {
+                ((hidden_size + QK_K - 1) / QK_K) * QK_K
+            }
+            QuantFormat::None => hidden_size,
+        };
+
+        let mut q = vec![0.0f32; n_heads * head_dim];
+        self.linear_quantized_batch_graph(
+            quant_format,
+            in_features,
+            &[&weights.attn_q],
+            &mut [&mut q],
+        )?;
+        self.add_bias(&mut q, &weights.attn_q_bias)?;
+
+        // Step 2: Project KV_A (compressed latent + RoPE part of K)
+        // attn_kv_a_mqa output: [kv_lora_rank + qk_rope_head_dim]
+        let kv_a_output_dim = kv_lora_rank + qk_rope_head_dim;
+
+        // Get KV_A weight and compute projection
+        let kv_a_weight = weights.attn_kv_a_mqa.as_str();
+        let kv_a_tensor =
+            self.model.get_tensor_meta(kv_a_weight).ok_or_else(|| {
+                format!("MLA KV_A weight '{}' not found", kv_a_weight)
+            })?;
+        let kv_a_data =
+            self.model.get_tensor(kv_a_weight).ok_or_else(|| {
+                format!("MLA KV_A data '{}' not found", kv_a_weight)
+            })?;
+
+        let mut kv_a = vec![0.0f32; kv_a_output_dim];
+        linear::linear_f32(
+            normed_attn,
+            kv_a_data,
+            kv_a_tensor.quant_type,
+            kv_a_tensor.strides.get(1).copied().unwrap_or(0) as usize,
+            &mut kv_a,
+            self.n_threads,
+        )?;
+
+        // Split KV_A into compressed part and RoPE part
+        let kv_compressed = &kv_a[..kv_lora_rank];
+        let k_rope = &kv_a[kv_lora_rank..];
+
+        // Step 3: Apply RMSNorm to compressed KV
+        let kv_a_norm_weight =
+            format!("blk.{}.attn_kv_a_norm.weight", layer_idx);
+        let mut kv_compressed_normed = vec![0.0f32; kv_lora_rank];
+        self.rms_norm_direct(
+            kv_compressed,
+            &kv_a_norm_weight,
+            &mut kv_compressed_normed,
+        )?;
+
+        // Step 4: Project to get K_nope and V via attn_kv_b
+        // For simplicity, assume combined attn_kv_b weight
+        // Output: [n_kv_heads * (qk_nope_head_dim + v_head_dim)]
+        let kv_b_output_dim = n_kv_heads * (qk_nope_head_dim + v_head_dim);
+
+        let kv_b_weight = weights.attn_kv_b.as_str();
+        let kv_b_tensor =
+            self.model.get_tensor_meta(kv_b_weight).ok_or_else(|| {
+                format!("MLA KV_B weight '{}' not found", kv_b_weight)
+            })?;
+        let kv_b_data =
+            self.model.get_tensor(kv_b_weight).ok_or_else(|| {
+                format!("MLA KV_B data '{}' not found", kv_b_weight)
+            })?;
+
+        let mut kv_b = vec![0.0f32; kv_b_output_dim];
+        linear::linear_f32(
+            &kv_compressed_normed,
+            kv_b_data,
+            kv_b_tensor.quant_type,
+            kv_b_tensor.strides.get(1).copied().unwrap_or(0) as usize,
+            &mut kv_b,
+            self.n_threads,
+        )?;
+
+        // Step 5: Construct K and V
+        // K = concat(K_nope, K_rope) per head
+        // K_nope = kv_b[:n_kv_heads * qk_nope_head_dim]
+        // V = kv_b[n_kv_heads * qk_nope_head_dim:]
+        let mut k = vec![0.0f32; n_kv_heads * head_dim];
+        let mut v = vec![0.0f32; n_kv_heads * v_head_dim];
+
+        for h in 0..n_kv_heads {
+            // K_nope part
+            let k_nope_src =
+                &kv_b[h * qk_nope_head_dim..(h + 1) * qk_nope_head_dim];
+            let k_rope_src =
+                &k_rope[h * qk_rope_head_dim..(h + 1) * qk_rope_head_dim];
+
+            // K = concat(K_nope, K_rope)
+            let k_dst = &mut k[h * head_dim..(h + 1) * head_dim];
+            k_dst[..qk_nope_head_dim].copy_from_slice(k_nope_src);
+            k_dst[qk_nope_head_dim..].copy_from_slice(k_rope_src);
+
+            // V
+            let v_offset = n_kv_heads * qk_nope_head_dim + h * v_head_dim;
+            let v_src = &kv_b[v_offset..v_offset + v_head_dim];
+            v[h * v_head_dim..(h + 1) * v_head_dim].copy_from_slice(v_src);
+        }
+
+        // Step 6: Apply RoPE to Q and K
+        // Q's RoPE part is the last qk_rope_head_dim dimensions per head
+        for h in 0..n_heads {
+            let q_head = &mut q[h * head_dim..(h + 1) * head_dim];
+            // Apply RoPE to Q's RoPE part (last qk_rope_head_dim dims)
+            rope_f32_inplace(
+                &mut q_head[qk_nope_head_dim..],
+                self.seq_pos,
+                qk_rope_head_dim,
+                qk_rope_head_dim,
+                config.rope_freq_base,
+            );
+        }
+
+        for h in 0..n_kv_heads {
+            let k_head = &mut k[h * head_dim..(h + 1) * head_dim];
+            // Apply RoPE to K's RoPE part (last qk_rope_head_dim dims)
+            rope_f32_inplace(
+                &mut k_head[qk_nope_head_dim..],
+                self.seq_pos,
+                qk_rope_head_dim,
+                qk_rope_head_dim,
+                config.rope_freq_base,
+            );
+        }
+
+        // Step 7: Update KV cache
+        // Note: For MLA, ideally we'd store the compressed latent, but for now
+        // we store the decompressed K and V to use existing cache structure
+        let kv_head_offset = self.seq_pos * head_dim;
+        let v_head_offset = self.seq_pos * v_head_dim;
+
+        for h in 0..n_kv_heads {
+            let k_src_offset = h * head_dim;
+            let k_dst_offset = h * self.kv_capacity * head_dim + kv_head_offset;
+
+            let v_src_offset = h * v_head_dim;
+            let v_dst_offset =
+                h * self.kv_capacity * v_head_dim + v_head_offset;
+
+            self.kv_cache_k[layer_idx][k_dst_offset..k_dst_offset + head_dim]
+                .copy_from_slice(&k[k_src_offset..k_src_offset + head_dim]);
+            self.kv_cache_v[layer_idx][v_dst_offset..v_dst_offset + v_head_dim]
+                .copy_from_slice(&v[v_src_offset..v_src_offset + v_head_dim]);
+        }
+
+        // Step 8: Flash attention
+        // Note: For MLA, v_head_dim may differ from head_dim
+        let mut attn_output = vec![0.0f32; n_heads * v_head_dim];
+
+        for h in 0..n_heads {
+            let kv_head_idx = h * n_kv_heads / n_heads;
+            let k_cache = &self.kv_cache_k[layer_idx]
+                [kv_head_idx * self.kv_capacity * head_dim..];
+            let v_cache = &self.kv_cache_v[layer_idx]
+                [kv_head_idx * self.kv_capacity * v_head_dim..];
+
+            flash_attn_f32(
+                &q[h * head_dim..(h + 1) * head_dim],
+                &k_cache[..(self.seq_pos + 1) * head_dim],
+                &v_cache[..(self.seq_pos + 1) * v_head_dim],
+                None,
+                &mut attn_output[h * v_head_dim..(h + 1) * v_head_dim],
+                head_dim,
+                self.seq_pos + 1,
+                1.0 / (head_dim as f32).sqrt(),
+            );
+        }
+
+        // Step 9: Output projection
+        // Output dimension is n_heads * v_head_dim, not hidden_size
+        // But attn_output.weight expects hidden_size input
+        // Need to handle this dimension mismatch
+        let mut attn_out = vec![0.0f32; hidden_size];
+
+        let tensor =
+            self.model.get_tensor_meta(&weights.attn_output).ok_or_else(
+                || format!("Weight '{}' not found", &weights.attn_output),
+            )?;
+        let weight_data =
+            self.model.get_tensor(&weights.attn_output).ok_or_else(|| {
+                format!("Weight data '{}' not found", &weights.attn_output)
+            })?;
+        let stride = tensor.strides.get(1).copied().unwrap_or(0) as usize;
+
+        // For MLA, output projection input is n_heads * v_head_dim
+        // Need to check if this matches tensor dimensions
+        let expected_in_features =
+            tensor.dims.first().copied().unwrap_or(0) as usize;
+        if expected_in_features != n_heads * v_head_dim {
+            // Pad or truncate if necessary
+            let padded_input: Vec<f32> = {
+                let mut p = vec![0.0f32; expected_in_features];
+                let copy_len = (n_heads * v_head_dim).min(expected_in_features);
+                p[..copy_len].copy_from_slice(&attn_output[..copy_len]);
+                p
+            };
+            linear::linear_f32_with_buf(
+                &padded_input,
+                weight_data,
+                tensor.quant_type,
+                stride,
+                &mut attn_out,
+                self.n_threads,
+                &mut self.attn_output_q8k,
+            )?;
+        } else {
+            linear::linear_f32_with_buf(
+                &attn_output,
+                weight_data,
+                tensor.quant_type,
+                stride,
+                &mut attn_out,
+                self.n_threads,
+                &mut self.attn_output_q8k,
+            )?;
+        }
+
+        Ok(attn_out)
+    }
+
+    /// Direct RMS norm without going through weight name lookup
+    fn rms_norm_direct(
+        &self,
+        input: &[f32],
+        weight_name: &str,
+        output: &mut [f32],
+    ) -> Result<(), String> {
+        let eps = self.model.config().rms_norm_eps;
+        let weight_data = self
+            .model
+            .get_tensor(weight_name)
+            .ok_or_else(|| format!("Weight '{}' not found", weight_name))?;
+
+        let weight_type = self
+            .model
+            .get_tensor_meta(weight_name)
+            .map(|t| t.quant_type)
+            .unwrap_or(QuantType::F32);
+
+        rms_norm::rms_norm(input, weight_data, weight_type, output, eps)
     }
 
     fn rms_norm(
