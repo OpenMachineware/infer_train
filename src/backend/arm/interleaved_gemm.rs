@@ -5144,19 +5144,23 @@ struct WorkParamsQ6K_8x4 {
     n_col_groups: usize,
 }
 
-/// Q6_K 8x4 GEMM work function (blocklen=4)
-/// Correctly implements Q6_K decoding following reference's ggml_gemm_q6_K_NxM_q8_K_generic_impl
+/// Q6_K 8x4 GEMM work function using SIMD (NEON DOTPROD)
+/// Based on reference's ggml_gemm_q6_K_8x4_q8_K implementation
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
-unsafe fn gemm_q6_k_8x4_work_fn(task_idx: usize, _tid: usize, data: *const u8) {
+#[target_feature(enable = "dotprod")]
+unsafe fn gemm_q6_k_8x4_work_fn_simd(
+    task_idx: usize,
+    _tid: usize,
+    data: *const u8,
+) {
+    use std::arch::aarch64::*;
+
     let params = &*(data as *const WorkParamsQ6K_8x4);
 
-    const BLOCKLEN: usize = 4;
+    const Q8_K_BLOCKLEN: usize = 4;
     const NCOLS: usize = 8;
-    const Q8_BLOCKLEN: usize = 4;
-    const BLOCKS_PER_HALF: usize = 64 / BLOCKLEN;
-    const Q8_HALF_STRIDE: usize = 512;
-    const Q8_LOW_HIGH_STEP: usize = 256;
+    const ACC_SIZE: usize = Q8_K_BLOCKLEN * 2;
 
     let n_col_groups = params.out_features / NCOLS;
     let col_group = task_idx % n_col_groups;
@@ -5165,104 +5169,324 @@ unsafe fn gemm_q6_k_8x4_work_fn(task_idx: usize, _tid: usize, data: *const u8) {
     let weight_ptr = params.weight_ptr.add(col_group * params.nb);
     let input_ptr = params.input_ptr.add(row_group * params.nb);
 
-    let row_start = row_group * Q8_BLOCKLEN;
+    let row_start = row_group * Q8_K_BLOCKLEN;
     let col_start = col_group * NCOLS;
 
-    // Accumulator: sumf[m][j] where m is token row (0-3), j is weight col (0-7)
-    let mut sumf: [[f32; NCOLS]; Q8_BLOCKLEN] = [[0.0; NCOLS]; Q8_BLOCKLEN];
+    let m4b: uint8x16_t = vdupq_n_u8(0x0f);
+    let mask_lo: uint8x16_t = vdupq_n_u8(0x03);
+    let mask_hi: uint8x16_t = vdupq_n_u8(0x30);
+    let m32s: int8x16_t = vdupq_n_s8(32);
+
+    let zero_f32: float32x4_t = vdupq_n_f32(0.0);
+    let mut acc_f32: [float32x4_t; ACC_SIZE] = [zero_f32; ACC_SIZE];
 
     for b in 0..params.nb {
         let q6 = &*weight_ptr.add(b);
         let q8 = &*input_ptr.add(b);
 
-        // Process k iterations (QK_K / (2 * BLOCKLEN) = 256/8 = 32 iterations)
-        for k in 0..(QK_K / (2 * BLOCKLEN)) {
-            let base_l =
-                (k / BLOCKS_PER_HALF) * 128 + (k % BLOCKS_PER_HALF) * BLOCKLEN;
-            let base_h = base_l + 64;
+        // Load d values
+        let d_vals: [f32; 8] = [
+            fp16_to_fp32(q6.d[0]),
+            fp16_to_fp32(q6.d[1]),
+            fp16_to_fp32(q6.d[2]),
+            fp16_to_fp32(q6.d[3]),
+            fp16_to_fp32(q6.d[4]),
+            fp16_to_fp32(q6.d[5]),
+            fp16_to_fp32(q6.d[6]),
+            fp16_to_fp32(q6.d[7]),
+        ];
+        let q6_d_0123: float32x4_t = vld1q_f32(d_vals.as_ptr());
+        let q6_d_4567: float32x4_t = vld1q_f32(d_vals.as_ptr().add(4));
+        let q8_d_0123: float32x4_t = vld1q_f32(q8.d.as_ptr());
 
-            let scale_idx_l = base_l / 16;
-            let scale_idx_h = base_h / 16;
+        // Compute scales with d multiplication - manually unrolled
+        let mut sbd_scale_0123: [float32x4_t; 4] = [zero_f32; 4];
+        let mut sbd_scale_4567: [float32x4_t; 4] = [zero_f32; 4];
 
-            let qh_shift_l = ((base_l % 128) / 32) * 2;
-            let qh_shift_h = ((base_h % 128) / 32) * 2;
+        sbd_scale_0123[0] = vmulq_laneq_f32(q6_d_0123, q8_d_0123, 0);
+        sbd_scale_4567[0] = vmulq_laneq_f32(q6_d_4567, q8_d_0123, 0);
+        sbd_scale_0123[1] = vmulq_laneq_f32(q6_d_0123, q8_d_0123, 1);
+        sbd_scale_4567[1] = vmulq_laneq_f32(q6_d_4567, q8_d_0123, 1);
+        sbd_scale_0123[2] = vmulq_laneq_f32(q6_d_0123, q8_d_0123, 2);
+        sbd_scale_4567[2] = vmulq_laneq_f32(q6_d_4567, q8_d_0123, 2);
+        sbd_scale_0123[3] = vmulq_laneq_f32(q6_d_0123, q8_d_0123, 3);
+        sbd_scale_4567[3] = vmulq_laneq_f32(q6_d_4567, q8_d_0123, 3);
 
-            let qh_half_l = (base_l / 128) * 32;
-            let qh_half_h = (base_h / 128) * 32;
+        // Load scales (i8 -> i16)
+        let mut q6_scales: [i16; 128] = [0; 128];
+        for i in 0..16 {
+            let scales: int8x8_t = vld1_s8(q6.scales.as_ptr().add(i * 8));
+            vst1q_s16(q6_scales.as_mut_ptr().add(i * 8), vmovl_s8(scales));
+        }
 
-            let q8_base = (k / BLOCKS_PER_HALF) * Q8_HALF_STRIDE
-                + (k % BLOCKS_PER_HALF) * (BLOCKLEN * 4);
+        let zero_s32: int32x4_t = vdupq_n_s32(0);
+        let mut acc_s32: [int32x4_t; ACC_SIZE] = [zero_s32; ACC_SIZE];
 
-            for m in 0..Q8_BLOCKLEN {
-                for j in 0..NCOLS {
-                    // Get scales directly from scales array (Q6_K scales are i8, no decoding needed)
-                    let scale_l = q6.scales[scale_idx_l * NCOLS + j];
-                    let scale_h = q6.scales[scale_idx_h * NCOLS + j];
+        for half in 0..2 {
+            let ql_base = q6.ql.as_ptr().add(half * 512);
+            let qh_base = q6.qh.as_ptr().add(half * 256);
 
-                    let mut sumi_l: i32 = 0;
-                    let mut sumi_h: i32 = 0;
+            for sb in 0..4 {
+                let mut acc_lo: [int32x4_t; ACC_SIZE] = [zero_s32; ACC_SIZE];
+                let mut acc_hi: [int32x4_t; ACC_SIZE] = [zero_s32; ACC_SIZE];
 
-                    for i in 0..BLOCKLEN {
-                        // ql decoding
-                        let ql_pos = k * NCOLS * BLOCKLEN + j * BLOCKLEN + i;
-                        let l_4 = (q6.ql[ql_pos] & 0xF) as i32;
-                        let hi_4 = ((q6.ql[ql_pos] >> 4) & 0xF) as i32;
+                let q8_base_l = q8.qs.as_ptr().add(half * 512 + sb * 64);
+                let q8_base_h = q8.qs.as_ptr().add(half * 512 + 256 + sb * 64);
 
-                        // qh decoding for low part
-                        let qh_idx_l = qh_half_l + ((base_l + i) % 32);
-                        let qh_chunk_l = qh_idx_l / BLOCKLEN;
-                        let qh_pos_l = qh_idx_l % BLOCKLEN;
-                        let qh_offset_l = qh_chunk_l * (BLOCKLEN * NCOLS)
-                            + j * BLOCKLEN
-                            + qh_pos_l;
-                        let hi_2_l =
-                            ((q6.qh[qh_offset_l] >> qh_shift_l) & 0x3) as i32;
+                let zero_s8: int8x16_t = vdupq_n_s8(0);
+                let mut q8_l: [int8x16_t; 4] = [zero_s8; 4];
+                let mut q8_h: [int8x16_t; 4] = [zero_s8; 4];
+                for k in 0..4 {
+                    q8_l[k] = vld1q_s8(q8_base_l.add(k * 16));
+                    q8_h[k] = vld1q_s8(q8_base_h.add(k * 16));
+                }
 
-                        // qh decoding for high part
-                        let qh_idx_h = qh_half_h + ((base_h + i) % 32);
-                        let qh_chunk_h = qh_idx_h / BLOCKLEN;
-                        let qh_pos_h = qh_idx_h % BLOCKLEN;
-                        let qh_offset_h = qh_chunk_h * (BLOCKLEN * NCOLS)
-                            + j * BLOCKLEN
-                            + qh_pos_h;
-                        let hi_2_h =
-                            ((q6.qh[qh_offset_h] >> qh_shift_h) & 0x3) as i32;
+                let ql_off_base = sb * 128;
+                let qh_off_base = ql_off_base & 255;
 
-                        // Final Q6_K values
-                        let q_l = ((hi_2_l << 4) | l_4) - 32;
-                        let q_h = ((hi_2_h << 4) | hi_4) - 32;
+                let zero_u8: uint8x16_t = vdupq_n_u8(0);
+                let mut q6_ql_0123: [uint8x16_t; 4] = [zero_u8; 4];
+                let mut q6_ql_4567: [uint8x16_t; 4] = [zero_u8; 4];
+                let mut q6_qh_0123: [uint8x16_t; 4] = [zero_u8; 4];
+                let mut q6_qh_4567: [uint8x16_t; 4] = [zero_u8; 4];
 
-                        // Q8_K values (interleaved)
-                        let q8_l = q8.qs[q8_base + m * BLOCKLEN + i] as i32;
-                        let q8_h = q8.qs
-                            [q8_base + m * BLOCKLEN + i + Q8_LOW_HIGH_STEP]
-                            as i32;
+                for k in 0..4 {
+                    q6_ql_0123[k] = vld1q_u8(ql_base.add(ql_off_base + k * 32));
+                    q6_ql_4567[k] =
+                        vld1q_u8(ql_base.add(ql_off_base + k * 32 + 16));
+                    q6_qh_0123[k] = vld1q_u8(qh_base.add(qh_off_base + k * 32));
+                    q6_qh_4567[k] =
+                        vld1q_u8(qh_base.add(qh_off_base + k * 32 + 16));
+                }
 
-                        sumi_l += q_l * q8_l;
-                        sumi_h += q_h * q8_h;
+                if sb > 1 {
+                    for k in 0..4 {
+                        q6_qh_0123[k] = vshrq_n_u8(q6_qh_0123[k], 2);
+                        q6_qh_4567[k] = vshrq_n_u8(q6_qh_4567[k], 2);
                     }
+                }
 
-                    // Apply scales and accumulate
-                    let d_j = fp16_to_fp32(q6.d[j]);
-                    sumf[m][j] += (sumi_l * scale_l as i32
-                        + sumi_h * scale_h as i32)
-                        as f32
-                        * d_j
-                        * q8.d[m];
+                for k in 0..4 {
+                    let hbit_lo_0123 = vandq_u8(q6_qh_0123[k], mask_lo);
+                    let hbit_hi_0123 = vandq_u8(q6_qh_0123[k], mask_hi);
+                    let hbit_lo_4567 = vandq_u8(q6_qh_4567[k], mask_lo);
+                    let hbit_hi_4567 = vandq_u8(q6_qh_4567[k], mask_hi);
+
+                    let q6_0123_lo = vsubq_s8(
+                        vreinterpretq_s8_u8(vsliq_n_u8(
+                            vandq_u8(q6_ql_0123[k], m4b),
+                            hbit_lo_0123,
+                            4,
+                        )),
+                        m32s,
+                    );
+                    let q6_0123_hi = vsubq_s8(
+                        vreinterpretq_s8_u8(vorrq_u8(
+                            vshrq_n_u8(q6_ql_0123[k], 4),
+                            hbit_hi_0123,
+                        )),
+                        m32s,
+                    );
+
+                    // Manually unrolled dot product
+                    acc_lo[0] =
+                        vdotq_laneq_s32(acc_lo[0], q6_0123_lo, q8_l[k], 0);
+                    acc_lo[1] =
+                        vdotq_laneq_s32(acc_lo[1], q6_0123_lo, q8_l[k], 1);
+                    acc_lo[2] =
+                        vdotq_laneq_s32(acc_lo[2], q6_0123_lo, q8_l[k], 2);
+                    acc_lo[3] =
+                        vdotq_laneq_s32(acc_lo[3], q6_0123_lo, q8_l[k], 3);
+                    acc_hi[0] =
+                        vdotq_laneq_s32(acc_hi[0], q6_0123_hi, q8_h[k], 0);
+                    acc_hi[1] =
+                        vdotq_laneq_s32(acc_hi[1], q6_0123_hi, q8_h[k], 1);
+                    acc_hi[2] =
+                        vdotq_laneq_s32(acc_hi[2], q6_0123_hi, q8_h[k], 2);
+                    acc_hi[3] =
+                        vdotq_laneq_s32(acc_hi[3], q6_0123_hi, q8_h[k], 3);
+
+                    let q6_4567_lo = vsubq_s8(
+                        vreinterpretq_s8_u8(vsliq_n_u8(
+                            vandq_u8(q6_ql_4567[k], m4b),
+                            hbit_lo_4567,
+                            4,
+                        )),
+                        m32s,
+                    );
+                    let q6_4567_hi = vsubq_s8(
+                        vreinterpretq_s8_u8(vorrq_u8(
+                            vshrq_n_u8(q6_ql_4567[k], 4),
+                            hbit_hi_4567,
+                        )),
+                        m32s,
+                    );
+
+                    acc_lo[4] =
+                        vdotq_laneq_s32(acc_lo[4], q6_4567_lo, q8_l[k], 0);
+                    acc_lo[5] =
+                        vdotq_laneq_s32(acc_lo[5], q6_4567_lo, q8_l[k], 1);
+                    acc_lo[6] =
+                        vdotq_laneq_s32(acc_lo[6], q6_4567_lo, q8_l[k], 2);
+                    acc_lo[7] =
+                        vdotq_laneq_s32(acc_lo[7], q6_4567_lo, q8_l[k], 3);
+                    acc_hi[4] =
+                        vdotq_laneq_s32(acc_hi[4], q6_4567_hi, q8_h[k], 0);
+                    acc_hi[5] =
+                        vdotq_laneq_s32(acc_hi[5], q6_4567_hi, q8_h[k], 1);
+                    acc_hi[6] =
+                        vdotq_laneq_s32(acc_hi[6], q6_4567_hi, q8_h[k], 2);
+                    acc_hi[7] =
+                        vdotq_laneq_s32(acc_hi[7], q6_4567_hi, q8_h[k], 3);
+                }
+
+                // Apply scales INSIDE the sub-block loop (following reference)
+                // scale_idx_l = half * 8 + sb, scale_idx_h = half * 8 + sb + 4
+                // col_groups = 2 (columns 0-3 and 4-7)
+                let scale_idx_l = half * 8 + sb;
+                let scale_idx_h = half * 8 + sb + 4;
+
+                // For g=0 (columns 0-3): acc_offset = 0, so acc_lo[0..3], acc_hi[0..3]
+                // For g=1 (columns 4-7): acc_offset = 4, so acc_lo[4..7], acc_hi[4..7]
+                // idx = row * 2 + g, so for g=0: idx=0,2,4,6, for g=1: idx=1,3,5,7
+                let scales_l16_g0: int16x4_t =
+                    vld1_s16(q6_scales.as_ptr().add(scale_idx_l * 8));
+                let scales_h16_g0: int16x4_t =
+                    vld1_s16(q6_scales.as_ptr().add(scale_idx_h * 8));
+                let scale_vec_l_g0: int32x4_t = vmovl_s16(scales_l16_g0);
+                let scale_vec_h_g0: int32x4_t = vmovl_s16(scales_h16_g0);
+
+                for row in 0..4 {
+                    let idx = row * 2; // row * 2 + 0 for g=0
+                    acc_s32[idx] =
+                        vmlaq_s32(acc_s32[idx], acc_lo[row], scale_vec_l_g0);
+                    acc_s32[idx] =
+                        vmlaq_s32(acc_s32[idx], acc_hi[row], scale_vec_h_g0);
+                }
+
+                let scales_l16_g1: int16x4_t =
+                    vld1_s16(q6_scales.as_ptr().add(scale_idx_l * 8 + 4));
+                let scales_h16_g1: int16x4_t =
+                    vld1_s16(q6_scales.as_ptr().add(scale_idx_h * 8 + 4));
+                let scale_vec_l_g1: int32x4_t = vmovl_s16(scales_l16_g1);
+                let scale_vec_h_g1: int32x4_t = vmovl_s16(scales_h16_g1);
+
+                for row in 0..4 {
+                    let idx = row * 2 + 1; // row * 2 + 1 for g=1
+                    acc_s32[idx] = vmlaq_s32(
+                        acc_s32[idx],
+                        acc_lo[row + 4],
+                        scale_vec_l_g1,
+                    );
+                    acc_s32[idx] = vmlaq_s32(
+                        acc_s32[idx],
+                        acc_hi[row + 4],
+                        scale_vec_h_g1,
+                    );
                 }
             }
         }
-    }
 
-    // Store results
-    for m in 0..Q8_BLOCKLEN {
-        let row = row_start + m;
-        for j in 0..NCOLS {
-            let col = col_start + j;
-            let offset = row * params.out_features + col;
-            *params.output_ptr.add(offset) = sumf[m][j];
+        // Apply superblock scales (d * d)
+        // idx0 = 2 * row for columns 0-3, idx1 = 2 * row + 1 for columns 4-7
+        for row in 0..4 {
+            let idx0 = 2 * row;
+            let idx1 = 2 * row + 1;
+            let acc_0123 = acc_s32[idx0];
+            let acc_4567 = acc_s32[idx1];
+            acc_f32[idx0] = vmlaq_f32(
+                acc_f32[idx0],
+                vcvtq_f32_s32(acc_0123),
+                sbd_scale_0123[row],
+            );
+            acc_f32[idx1] = vmlaq_f32(
+                acc_f32[idx1],
+                vcvtq_f32_s32(acc_4567),
+                sbd_scale_4567[row],
+            );
         }
     }
+
+    // Store results - manually unrolled to satisfy const lane requirement
+    // For row i: acc_f32[2*i + 0] = columns 0-3, acc_f32[2*i + 1] = columns 4-7
+    let out = params.output_ptr;
+    let of = params.out_features;
+
+    // m = 0: acc_f32[0] for cols 0-3, acc_f32[1] for cols 4-7
+    *out.add((row_start + 0) * of + col_start + 0) =
+        vgetq_lane_f32(acc_f32[0], 0);
+    *out.add((row_start + 0) * of + col_start + 1) =
+        vgetq_lane_f32(acc_f32[0], 1);
+    *out.add((row_start + 0) * of + col_start + 2) =
+        vgetq_lane_f32(acc_f32[0], 2);
+    *out.add((row_start + 0) * of + col_start + 3) =
+        vgetq_lane_f32(acc_f32[0], 3);
+    *out.add((row_start + 0) * of + col_start + 4) =
+        vgetq_lane_f32(acc_f32[1], 0);
+    *out.add((row_start + 0) * of + col_start + 5) =
+        vgetq_lane_f32(acc_f32[1], 1);
+    *out.add((row_start + 0) * of + col_start + 6) =
+        vgetq_lane_f32(acc_f32[1], 2);
+    *out.add((row_start + 0) * of + col_start + 7) =
+        vgetq_lane_f32(acc_f32[1], 3);
+    // m = 1: acc_f32[2] for cols 0-3, acc_f32[3] for cols 4-7
+    *out.add((row_start + 1) * of + col_start + 0) =
+        vgetq_lane_f32(acc_f32[2], 0);
+    *out.add((row_start + 1) * of + col_start + 1) =
+        vgetq_lane_f32(acc_f32[2], 1);
+    *out.add((row_start + 1) * of + col_start + 2) =
+        vgetq_lane_f32(acc_f32[2], 2);
+    *out.add((row_start + 1) * of + col_start + 3) =
+        vgetq_lane_f32(acc_f32[2], 3);
+    *out.add((row_start + 1) * of + col_start + 4) =
+        vgetq_lane_f32(acc_f32[3], 0);
+    *out.add((row_start + 1) * of + col_start + 5) =
+        vgetq_lane_f32(acc_f32[3], 1);
+    *out.add((row_start + 1) * of + col_start + 6) =
+        vgetq_lane_f32(acc_f32[3], 2);
+    *out.add((row_start + 1) * of + col_start + 7) =
+        vgetq_lane_f32(acc_f32[3], 3);
+    // m = 2: acc_f32[4] for cols 0-3, acc_f32[5] for cols 4-7
+    *out.add((row_start + 2) * of + col_start + 0) =
+        vgetq_lane_f32(acc_f32[4], 0);
+    *out.add((row_start + 2) * of + col_start + 1) =
+        vgetq_lane_f32(acc_f32[4], 1);
+    *out.add((row_start + 2) * of + col_start + 2) =
+        vgetq_lane_f32(acc_f32[4], 2);
+    *out.add((row_start + 2) * of + col_start + 3) =
+        vgetq_lane_f32(acc_f32[4], 3);
+    *out.add((row_start + 2) * of + col_start + 4) =
+        vgetq_lane_f32(acc_f32[5], 0);
+    *out.add((row_start + 2) * of + col_start + 5) =
+        vgetq_lane_f32(acc_f32[5], 1);
+    *out.add((row_start + 2) * of + col_start + 6) =
+        vgetq_lane_f32(acc_f32[5], 2);
+    *out.add((row_start + 2) * of + col_start + 7) =
+        vgetq_lane_f32(acc_f32[5], 3);
+    // m = 3: acc_f32[6] for cols 0-3, acc_f32[7] for cols 4-7
+    *out.add((row_start + 3) * of + col_start + 0) =
+        vgetq_lane_f32(acc_f32[6], 0);
+    *out.add((row_start + 3) * of + col_start + 1) =
+        vgetq_lane_f32(acc_f32[6], 1);
+    *out.add((row_start + 3) * of + col_start + 2) =
+        vgetq_lane_f32(acc_f32[6], 2);
+    *out.add((row_start + 3) * of + col_start + 3) =
+        vgetq_lane_f32(acc_f32[6], 3);
+    *out.add((row_start + 3) * of + col_start + 4) =
+        vgetq_lane_f32(acc_f32[7], 0);
+    *out.add((row_start + 3) * of + col_start + 5) =
+        vgetq_lane_f32(acc_f32[7], 1);
+    *out.add((row_start + 3) * of + col_start + 6) =
+        vgetq_lane_f32(acc_f32[7], 2);
+    *out.add((row_start + 3) * of + col_start + 7) =
+        vgetq_lane_f32(acc_f32[7], 3);
+}
+
+/// Fallback scalar implementation
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn gemm_q6_k_8x4_work_fn(task_idx: usize, _tid: usize, data: *const u8) {
+    gemm_q6_k_8x4_work_fn_simd(task_idx, _tid, data);
 }
 
 /// Q6_K 8x4 GEMM (blocklen=4)
@@ -5314,25 +5538,33 @@ pub unsafe fn gemm_q6_k_8x4_q8_k_x4(
 }
 
 /// Chunked work function for Q6_K - processes multiple (row_group, col_group) pairs per task
+/// SIMD implementation based on reference's ggml_gemm_q6_K_8x4_q8_K
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
+#[target_feature(enable = "dotprod")]
 unsafe fn gemm_q6_k_8x4_work_fn_chunked(
     task_idx: usize,
     _tid: usize,
     data: *const u8,
 ) {
+    use std::arch::aarch64::*;
+
     let params = &*(data as *const WorkParamsQ6K_8x4);
 
-    const BLOCKLEN: usize = 4;
+    const Q8_K_BLOCKLEN: usize = 4;
     const NCOLS: usize = 8;
-    const Q8_BLOCKLEN: usize = 4;
-    const BLOCKS_PER_HALF: usize = 64 / BLOCKLEN;
-    const Q8_HALF_STRIDE: usize = 512;
-    const Q8_LOW_HIGH_STEP: usize = 256;
+    const ACC_SIZE: usize = Q8_K_BLOCKLEN * 2;
 
     let total_work = (params.n_tokens / 4) * (params.out_features / NCOLS);
     let start = task_idx * params.chunk_size;
     let end = (start + params.chunk_size).min(total_work);
+
+    let m4b: uint8x16_t = vdupq_n_u8(0x0f);
+    let mask_lo: uint8x16_t = vdupq_n_u8(0x03);
+    let mask_hi: uint8x16_t = vdupq_n_u8(0x30);
+    let m32s: int8x16_t = vdupq_n_s8(32);
+    let zero_f32: float32x4_t = vdupq_n_f32(0.0);
+    let zero_s32: int32x4_t = vdupq_n_s32(0);
 
     for work_idx in start..end {
         let col_group = work_idx % params.n_col_groups;
@@ -5341,96 +5573,248 @@ unsafe fn gemm_q6_k_8x4_work_fn_chunked(
         let weight_ptr = params.weight_ptr.add(col_group * params.nb);
         let input_ptr = params.input_ptr.add(row_group * params.nb);
 
-        let row_start = row_group * Q8_BLOCKLEN;
+        let row_start = row_group * Q8_K_BLOCKLEN;
         let col_start = col_group * NCOLS;
 
-        let mut sumf: [[f32; NCOLS]; Q8_BLOCKLEN] = [[0.0; NCOLS]; Q8_BLOCKLEN];
+        let mut acc_f32: [float32x4_t; ACC_SIZE] = [zero_f32; ACC_SIZE];
 
         for b in 0..params.nb {
             let q6 = &*weight_ptr.add(b);
             let q8 = &*input_ptr.add(b);
 
-            for k in 0..(QK_K / (2 * BLOCKLEN)) {
-                let base_l = (k / BLOCKS_PER_HALF) * 128
-                    + (k % BLOCKS_PER_HALF) * BLOCKLEN;
-                let base_h = base_l + 64;
+            // Load d values
+            let d_vals: [f32; 8] = [
+                fp16_to_fp32(q6.d[0]),
+                fp16_to_fp32(q6.d[1]),
+                fp16_to_fp32(q6.d[2]),
+                fp16_to_fp32(q6.d[3]),
+                fp16_to_fp32(q6.d[4]),
+                fp16_to_fp32(q6.d[5]),
+                fp16_to_fp32(q6.d[6]),
+                fp16_to_fp32(q6.d[7]),
+            ];
+            let q6_d_0123: float32x4_t = vld1q_f32(d_vals.as_ptr());
+            let q6_d_4567: float32x4_t = vld1q_f32(d_vals.as_ptr().add(4));
+            let q8_d_0123: float32x4_t = vld1q_f32(q8.d.as_ptr());
 
-                let scale_idx_l = base_l / 16;
-                let scale_idx_h = base_h / 16;
+            // Compute scales with d multiplication
+            let sbd_scale_0123: [float32x4_t; 4] = [
+                vmulq_laneq_f32(q6_d_0123, q8_d_0123, 0),
+                vmulq_laneq_f32(q6_d_0123, q8_d_0123, 1),
+                vmulq_laneq_f32(q6_d_0123, q8_d_0123, 2),
+                vmulq_laneq_f32(q6_d_0123, q8_d_0123, 3),
+            ];
+            let sbd_scale_4567: [float32x4_t; 4] = [
+                vmulq_laneq_f32(q6_d_4567, q8_d_0123, 0),
+                vmulq_laneq_f32(q6_d_4567, q8_d_0123, 1),
+                vmulq_laneq_f32(q6_d_4567, q8_d_0123, 2),
+                vmulq_laneq_f32(q6_d_4567, q8_d_0123, 3),
+            ];
 
-                let qh_shift_l = ((base_l % 128) / 32) * 2;
-                let qh_shift_h = ((base_h % 128) / 32) * 2;
+            // Load scales (i8 -> i16)
+            let mut q6_scales: [i16; 128] = [0; 128];
+            for i in 0..16 {
+                let scales: int8x8_t = vld1_s8(q6.scales.as_ptr().add(i * 8));
+                vst1q_s16(q6_scales.as_mut_ptr().add(i * 8), vmovl_s8(scales));
+            }
 
-                let qh_half_l = (base_l / 128) * 32;
-                let qh_half_h = (base_h / 128) * 32;
+            let mut acc_s32: [int32x4_t; ACC_SIZE] = [zero_s32; ACC_SIZE];
 
-                let q8_base = (k / BLOCKS_PER_HALF) * Q8_HALF_STRIDE
-                    + (k % BLOCKS_PER_HALF) * (BLOCKLEN * 4);
+            for half in 0..2 {
+                let ql_base = q6.ql.as_ptr().add(half * 512);
+                let qh_base = q6.qh.as_ptr().add(half * 256);
 
-                for m in 0..Q8_BLOCKLEN {
-                    for j in 0..NCOLS {
-                        let scale_l = q6.scales[scale_idx_l * NCOLS + j];
-                        let scale_h = q6.scales[scale_idx_h * NCOLS + j];
+                for sb in 0..4 {
+                    let mut acc_lo: [int32x4_t; 8] = [zero_s32; 8];
+                    let mut acc_hi: [int32x4_t; 8] = [zero_s32; 8];
 
-                        let mut sumi_l: i32 = 0;
-                        let mut sumi_h: i32 = 0;
+                    let q8_base_l = q8.qs.as_ptr().add(half * 512 + sb * 64);
+                    let q8_base_h =
+                        q8.qs.as_ptr().add(half * 512 + 256 + sb * 64);
 
-                        for i in 0..BLOCKLEN {
-                            let ql_pos =
-                                k * NCOLS * BLOCKLEN + j * BLOCKLEN + i;
-                            let l_4 = (q6.ql[ql_pos] & 0xF) as i32;
-                            let hi_4 = ((q6.ql[ql_pos] >> 4) & 0xF) as i32;
+                    let mut q8_l: [int8x16_t; 4] = [vdupq_n_s8(0); 4];
+                    let mut q8_h: [int8x16_t; 4] = [vdupq_n_s8(0); 4];
+                    for k in 0..4 {
+                        q8_l[k] = vld1q_s8(q8_base_l.add(k * 16));
+                        q8_h[k] = vld1q_s8(q8_base_h.add(k * 16));
+                    }
 
-                            let qh_idx_l = qh_half_l + ((base_l + i) % 32);
-                            let qh_chunk_l = qh_idx_l / BLOCKLEN;
-                            let qh_pos_l = qh_idx_l % BLOCKLEN;
-                            let qh_offset_l = qh_chunk_l * (BLOCKLEN * NCOLS)
-                                + j * BLOCKLEN
-                                + qh_pos_l;
-                            let hi_2_l = ((q6.qh[qh_offset_l] >> qh_shift_l)
-                                & 0x3)
-                                as i32;
+                    let ql_off_base = sb * 128;
+                    let qh_off_base = ql_off_base & 255;
 
-                            let qh_idx_h = qh_half_h + ((base_h + i) % 32);
-                            let qh_chunk_h = qh_idx_h / BLOCKLEN;
-                            let qh_pos_h = qh_idx_h % BLOCKLEN;
-                            let qh_offset_h = qh_chunk_h * (BLOCKLEN * NCOLS)
-                                + j * BLOCKLEN
-                                + qh_pos_h;
-                            let hi_2_h = ((q6.qh[qh_offset_h] >> qh_shift_h)
-                                & 0x3)
-                                as i32;
+                    let mut q6_ql_0123: [uint8x16_t; 4] = [vdupq_n_u8(0); 4];
+                    let mut q6_ql_4567: [uint8x16_t; 4] = [vdupq_n_u8(0); 4];
+                    let mut q6_qh_0123: [uint8x16_t; 4] = [vdupq_n_u8(0); 4];
+                    let mut q6_qh_4567: [uint8x16_t; 4] = [vdupq_n_u8(0); 4];
 
-                            let q_l = ((hi_2_l << 4) | l_4) - 32;
-                            let q_h = ((hi_2_h << 4) | hi_4) - 32;
+                    for k in 0..4 {
+                        q6_ql_0123[k] =
+                            vld1q_u8(ql_base.add(ql_off_base + k * 32));
+                        q6_ql_4567[k] =
+                            vld1q_u8(ql_base.add(ql_off_base + k * 32 + 16));
+                        q6_qh_0123[k] =
+                            vld1q_u8(qh_base.add(qh_off_base + k * 32));
+                        q6_qh_4567[k] =
+                            vld1q_u8(qh_base.add(qh_off_base + k * 32 + 16));
+                    }
 
-                            let q8_l = q8.qs[q8_base + m * BLOCKLEN + i] as i32;
-                            let q8_h = q8.qs
-                                [q8_base + m * BLOCKLEN + i + Q8_LOW_HIGH_STEP]
-                                as i32;
-
-                            sumi_l += q_l * q8_l;
-                            sumi_h += q_h * q8_h;
+                    if sb > 1 {
+                        for k in 0..4 {
+                            q6_qh_0123[k] = vshrq_n_u8(q6_qh_0123[k], 2);
+                            q6_qh_4567[k] = vshrq_n_u8(q6_qh_4567[k], 2);
                         }
+                    }
 
-                        let d_j = fp16_to_fp32(q6.d[j]);
-                        sumf[m][j] += (sumi_l * scale_l as i32
-                            + sumi_h * scale_h as i32)
-                            as f32
-                            * d_j
-                            * q8.d[m];
+                    for k in 0..4 {
+                        let hbit_lo_0123 = vandq_u8(q6_qh_0123[k], mask_lo);
+                        let hbit_hi_0123 = vandq_u8(q6_qh_0123[k], mask_hi);
+                        let hbit_lo_4567 = vandq_u8(q6_qh_4567[k], mask_lo);
+                        let hbit_hi_4567 = vandq_u8(q6_qh_4567[k], mask_hi);
+
+                        let q6_0123_lo = vsubq_s8(
+                            vreinterpretq_s8_u8(vsliq_n_u8(
+                                vandq_u8(q6_ql_0123[k], m4b),
+                                hbit_lo_0123,
+                                4,
+                            )),
+                            m32s,
+                        );
+                        let q6_0123_hi = vsubq_s8(
+                            vreinterpretq_s8_u8(vorrq_u8(
+                                vshrq_n_u8(q6_ql_0123[k], 4),
+                                hbit_hi_0123,
+                            )),
+                            m32s,
+                        );
+
+                        acc_lo[0] =
+                            vdotq_laneq_s32(acc_lo[0], q6_0123_lo, q8_l[k], 0);
+                        acc_lo[1] =
+                            vdotq_laneq_s32(acc_lo[1], q6_0123_lo, q8_l[k], 1);
+                        acc_lo[2] =
+                            vdotq_laneq_s32(acc_lo[2], q6_0123_lo, q8_l[k], 2);
+                        acc_lo[3] =
+                            vdotq_laneq_s32(acc_lo[3], q6_0123_lo, q8_l[k], 3);
+                        acc_hi[0] =
+                            vdotq_laneq_s32(acc_hi[0], q6_0123_hi, q8_h[k], 0);
+                        acc_hi[1] =
+                            vdotq_laneq_s32(acc_hi[1], q6_0123_hi, q8_h[k], 1);
+                        acc_hi[2] =
+                            vdotq_laneq_s32(acc_hi[2], q6_0123_hi, q8_h[k], 2);
+                        acc_hi[3] =
+                            vdotq_laneq_s32(acc_hi[3], q6_0123_hi, q8_h[k], 3);
+
+                        let q6_4567_lo = vsubq_s8(
+                            vreinterpretq_s8_u8(vsliq_n_u8(
+                                vandq_u8(q6_ql_4567[k], m4b),
+                                hbit_lo_4567,
+                                4,
+                            )),
+                            m32s,
+                        );
+                        let q6_4567_hi = vsubq_s8(
+                            vreinterpretq_s8_u8(vorrq_u8(
+                                vshrq_n_u8(q6_ql_4567[k], 4),
+                                hbit_hi_4567,
+                            )),
+                            m32s,
+                        );
+
+                        acc_lo[4] =
+                            vdotq_laneq_s32(acc_lo[4], q6_4567_lo, q8_l[k], 0);
+                        acc_lo[5] =
+                            vdotq_laneq_s32(acc_lo[5], q6_4567_lo, q8_l[k], 1);
+                        acc_lo[6] =
+                            vdotq_laneq_s32(acc_lo[6], q6_4567_lo, q8_l[k], 2);
+                        acc_lo[7] =
+                            vdotq_laneq_s32(acc_lo[7], q6_4567_lo, q8_l[k], 3);
+                        acc_hi[4] =
+                            vdotq_laneq_s32(acc_hi[4], q6_4567_hi, q8_h[k], 0);
+                        acc_hi[5] =
+                            vdotq_laneq_s32(acc_hi[5], q6_4567_hi, q8_h[k], 1);
+                        acc_hi[6] =
+                            vdotq_laneq_s32(acc_hi[6], q6_4567_hi, q8_h[k], 2);
+                        acc_hi[7] =
+                            vdotq_laneq_s32(acc_hi[7], q6_4567_hi, q8_h[k], 3);
+                    }
+
+                    // Apply scales
+                    let scale_idx_l = half * 8 + sb;
+                    let scale_idx_h = half * 8 + sb + 4;
+
+                    // g=0: columns 0-3
+                    let scales_l16_g0: int16x4_t =
+                        vld1_s16(q6_scales.as_ptr().add(scale_idx_l * 8));
+                    let scales_h16_g0: int16x4_t =
+                        vld1_s16(q6_scales.as_ptr().add(scale_idx_h * 8));
+                    let scale_vec_l_g0: int32x4_t = vmovl_s16(scales_l16_g0);
+                    let scale_vec_h_g0: int32x4_t = vmovl_s16(scales_h16_g0);
+
+                    for row in 0..4 {
+                        let idx = row * 2;
+                        acc_s32[idx] = vmlaq_s32(
+                            acc_s32[idx],
+                            acc_lo[row],
+                            scale_vec_l_g0,
+                        );
+                        acc_s32[idx] = vmlaq_s32(
+                            acc_s32[idx],
+                            acc_hi[row],
+                            scale_vec_h_g0,
+                        );
+                    }
+
+                    // g=1: columns 4-7
+                    let scales_l16_g1: int16x4_t =
+                        vld1_s16(q6_scales.as_ptr().add(scale_idx_l * 8 + 4));
+                    let scales_h16_g1: int16x4_t =
+                        vld1_s16(q6_scales.as_ptr().add(scale_idx_h * 8 + 4));
+                    let scale_vec_l_g1: int32x4_t = vmovl_s16(scales_l16_g1);
+                    let scale_vec_h_g1: int32x4_t = vmovl_s16(scales_h16_g1);
+
+                    for row in 0..4 {
+                        let idx = row * 2 + 1;
+                        acc_s32[idx] = vmlaq_s32(
+                            acc_s32[idx],
+                            acc_lo[row + 4],
+                            scale_vec_l_g1,
+                        );
+                        acc_s32[idx] = vmlaq_s32(
+                            acc_s32[idx],
+                            acc_hi[row + 4],
+                            scale_vec_h_g1,
+                        );
                     }
                 }
             }
+
+            // Apply superblock scales
+            for row in 0..4 {
+                let idx0 = 2 * row;
+                let idx1 = 2 * row + 1;
+                let acc_0123 = acc_s32[idx0];
+                let acc_4567 = acc_s32[idx1];
+                acc_f32[idx0] = vmlaq_f32(
+                    acc_f32[idx0],
+                    vcvtq_f32_s32(acc_0123),
+                    sbd_scale_0123[row],
+                );
+                acc_f32[idx1] = vmlaq_f32(
+                    acc_f32[idx1],
+                    vcvtq_f32_s32(acc_4567),
+                    sbd_scale_4567[row],
+                );
+            }
         }
 
-        for m in 0..Q8_BLOCKLEN {
-            let row = row_start + m;
-            for j in 0..NCOLS {
-                let col = col_start + j;
-                let offset = row * params.out_features + col;
-                *params.output_ptr.add(offset) = sumf[m][j];
-            }
+        // Store results
+        let out = params.output_ptr;
+        let of = params.out_features;
+
+        for i in 0..4 {
+            let row = row_start + i;
+            vst1q_f32(out.add(row * of + col_start), acc_f32[2 * i]);
+            vst1q_f32(out.add(row * of + col_start + 4), acc_f32[2 * i + 1]);
         }
     }
 }

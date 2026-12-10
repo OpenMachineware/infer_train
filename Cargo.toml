@@ -317,6 +317,10 @@ name = "check_ffn"
 path = "tools/check_ffn.rs"
 
 [[bin]]
+name = "gemm_repack_overhead"
+path = "tools/gemm_repack_overhead.rs"
+
+[[bin]]
 name = "down_proj_bench"
 path = "tools/down_proj_bench.rs"
 
@@ -498,3 +502,15 @@ path = "tools/vecdot_calc.rs"
 [[bin]]
 name = "vecdot_all_bench"
 path = "tools/vecdot_all_bench.rs"
+
+[[bin]]
+name = "interleaved_gemv_bench"
+path = "tools/interleaved_gemv_bench.rs"
+
+[[bin]]
+name = "bench_all"
+path = "tools/bench_all.rs"
+
+[[bin]]
+name = "q6k_perf_test"
+path = "tools/q6k_perf_test.rs"
