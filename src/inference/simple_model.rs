@@ -8,6 +8,122 @@ use crate::model::{GgufFile, GgufTensorInfo};
 use crate::tokenizer::Tokenizer;
 use std::collections::HashMap;
 
+/// Attention architecture type
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttentionType {
+    /// Standard attention with separate Q, K, V (LLaMA, Qwen, etc.)
+    Standard,
+    /// Multi-head Latent Attention (DeepSeek V2/V3)
+    MLA,
+    /// Multi-Query Attention (PaLM)
+    MQA,
+    /// Grouped-Query Attention (LLaMA-2)
+    GQA,
+}
+
+/// Pre-computed layer weight names (avoids format! in hot path)
+#[derive(Clone)]
+pub struct LayerWeightNames {
+    pub attn_norm: String,
+    pub attn_q: String,
+    pub attn_k: String,
+    pub attn_v: String,
+    pub attn_q_bias: String,
+    pub attn_k_bias: String,
+    pub attn_v_bias: String,
+    pub attn_q_norm: String,
+    pub attn_k_norm: String,
+    pub attn_output: String,
+    pub ffn_norm: String,
+    pub ffn_gate: String,
+    pub ffn_up: String,
+    pub ffn_down: String,
+    // MLA-specific fields
+    pub attn_kv_a_mqa: String,
+    pub attn_kv_b: String,
+    pub attn_k_b: String,
+    pub attn_v_b: String,
+}
+
+impl LayerWeightNames {
+    /// Create weight names for a layer based on architecture
+    pub fn from_arch(layer_idx: usize, attention_type: AttentionType) -> Self {
+        match attention_type {
+            AttentionType::Standard
+            | AttentionType::GQA
+            | AttentionType::MQA => {
+                Self {
+                    attn_norm: format!("blk.{}.attn_norm.weight", layer_idx),
+                    attn_q: format!("blk.{}.attn_q.weight", layer_idx),
+                    attn_k: format!("blk.{}.attn_k.weight", layer_idx),
+                    attn_v: format!("blk.{}.attn_v.weight", layer_idx),
+                    attn_q_bias: format!("blk.{}.attn_q.bias", layer_idx),
+                    attn_k_bias: format!("blk.{}.attn_k.bias", layer_idx),
+                    attn_v_bias: format!("blk.{}.attn_v.bias", layer_idx),
+                    attn_q_norm: format!(
+                        "blk.{}.attn_q_norm.weight",
+                        layer_idx
+                    ),
+                    attn_k_norm: format!(
+                        "blk.{}.attn_k_norm.weight",
+                        layer_idx
+                    ),
+                    attn_output: format!(
+                        "blk.{}.attn_output.weight",
+                        layer_idx
+                    ),
+                    ffn_norm: format!("blk.{}.ffn_norm.weight", layer_idx),
+                    ffn_gate: format!("blk.{}.ffn_gate.weight", layer_idx),
+                    ffn_up: format!("blk.{}.ffn_up.weight", layer_idx),
+                    ffn_down: format!("blk.{}.ffn_down.weight", layer_idx),
+                    // MLA fields (empty for standard)
+                    attn_kv_a_mqa: String::new(),
+                    attn_kv_b: String::new(),
+                    attn_k_b: String::new(),
+                    attn_v_b: String::new(),
+                }
+            }
+            AttentionType::MLA => {
+                Self {
+                    attn_norm: format!("blk.{}.attn_norm.weight", layer_idx),
+                    // Standard Q weight (MLA has Q separate from KV)
+                    attn_q: format!("blk.{}.attn_q.weight", layer_idx),
+                    // K/V are not separate in MLA, use kv_a_mqa and kv_b
+                    attn_k: String::new(),
+                    attn_v: String::new(),
+                    attn_q_bias: format!("blk.{}.attn_q.bias", layer_idx),
+                    attn_k_bias: String::new(),
+                    attn_v_bias: String::new(),
+                    attn_q_norm: format!(
+                        "blk.{}.attn_q_norm.weight",
+                        layer_idx
+                    ),
+                    attn_k_norm: format!(
+                        "blk.{}.attn_k_norm.weight",
+                        layer_idx
+                    ),
+                    attn_output: format!(
+                        "blk.{}.attn_output.weight",
+                        layer_idx
+                    ),
+                    ffn_norm: format!("blk.{}.ffn_norm.weight", layer_idx),
+                    ffn_gate: format!("blk.{}.ffn_gate.weight", layer_idx),
+                    ffn_up: format!("blk.{}.ffn_up.weight", layer_idx),
+                    ffn_down: format!("blk.{}.ffn_down.weight", layer_idx),
+                    // MLA-specific
+                    attn_kv_a_mqa: format!(
+                        "blk.{}.attn_kv_a_mqa.weight",
+                        layer_idx
+                    ),
+                    attn_kv_b: format!("blk.{}.attn_kv_b.weight", layer_idx),
+                    attn_k_b: format!("blk.{}.attn_k_b.weight", layer_idx),
+                    attn_v_b: format!("blk.{}.attn_v_b.weight", layer_idx),
+                }
+            }
+        }
+    }
+}
+
 /// Simple model holding weights and config
 pub struct SimpleModel {
     /// GGUF file reference
@@ -25,6 +141,8 @@ pub struct SimpleModel {
 /// Model configuration
 #[derive(Debug, Clone)]
 pub struct ModelConfig {
+    pub architecture: String,
+    pub attention_type: AttentionType,
     pub n_layers: usize,
     pub hidden_size: usize,
     pub n_heads: usize,
@@ -46,6 +164,9 @@ impl ModelConfig {
 
         let prefix = format!("{}.", arch);
 
+        // Detect attention type from architecture name and tensor names
+        let attention_type = Self::detect_attention_type(&arch, gguf);
+
         // Try to get vocab_size from metadata, fallback to token_embd dimensions
         let vocab_size = gguf
             .get_meta::<u64>(&format!("{}vocab_size", prefix))
@@ -61,6 +182,8 @@ impl ModelConfig {
             .unwrap_or(32000) as usize;
 
         Self {
+            architecture: arch.clone(),
+            attention_type,
             n_layers: gguf
                 .get_meta::<u64>(&format!("{}block_count", prefix))
                 .or_else(|| gguf.get_meta::<u64>("llama.block_count"))
@@ -127,6 +250,24 @@ impl ModelConfig {
                     gguf.get_meta::<f32>("llama.attention.layer_norm_epsilon")
                 })
                 .unwrap_or(1e-6),
+        }
+    }
+
+    /// Detect attention type from architecture name and tensor names
+    fn detect_attention_type(arch: &str, gguf: &GgufFile) -> AttentionType {
+        // Check for MLA by looking for MLA-specific tensor names
+        let has_mla_tensors = gguf.tensors.iter().any(|t| {
+            t.name.contains("attn_kv_a_mqa") || t.name.contains("attn_kv_b")
+        });
+
+        if has_mla_tensors {
+            return AttentionType::MLA;
+        }
+
+        // Check architecture name for known MLA architectures
+        match arch {
+            "deepseek2" | "deepseek3" => AttentionType::MLA,
+            _ => AttentionType::Standard,
         }
     }
 

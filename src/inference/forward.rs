@@ -12,8 +12,9 @@ use crate::backend::arm::{
     rope::rope_f32_inplace,
 };
 use crate::inference::{
-    LayerDebugState, QuantFormat, QuantizedInput, QuantizedInputBatch,
-    SimpleModel, quantize_input_batch, quantize_input_to,
+    AttentionType, LayerDebugState, LayerWeightNames, QuantFormat,
+    QuantizedInput, QuantizedInputBatch, SimpleModel, quantize_input_batch,
+    quantize_input_to,
 };
 use crate::types::*;
 
@@ -51,46 +52,6 @@ macro_rules! time_op {
     ($name:expr, $block:block) => {
         $block
     };
-}
-
-/// Pre-computed layer weight names (avoids format! in hot path)
-#[derive(Clone)]
-struct LayerWeightNames {
-    attn_norm: String,
-    attn_q: String,
-    attn_k: String,
-    attn_v: String,
-    attn_q_bias: String,
-    attn_k_bias: String,
-    attn_v_bias: String,
-    attn_q_norm: String,
-    attn_k_norm: String,
-    attn_output: String,
-    ffn_norm: String,
-    ffn_gate: String,
-    ffn_up: String,
-    ffn_down: String,
-}
-
-impl LayerWeightNames {
-    fn new(layer_idx: usize) -> Self {
-        Self {
-            attn_norm: format!("blk.{}.attn_norm.weight", layer_idx),
-            attn_q: format!("blk.{}.attn_q.weight", layer_idx),
-            attn_k: format!("blk.{}.attn_k.weight", layer_idx),
-            attn_v: format!("blk.{}.attn_v.weight", layer_idx),
-            attn_q_bias: format!("blk.{}.attn_q.bias", layer_idx),
-            attn_k_bias: format!("blk.{}.attn_k.bias", layer_idx),
-            attn_v_bias: format!("blk.{}.attn_v.bias", layer_idx),
-            attn_q_norm: format!("blk.{}.attn_q_norm.weight", layer_idx),
-            attn_k_norm: format!("blk.{}.attn_k_norm.weight", layer_idx),
-            attn_output: format!("blk.{}.attn_output.weight", layer_idx),
-            ffn_norm: format!("blk.{}.ffn_norm.weight", layer_idx),
-            ffn_gate: format!("blk.{}.ffn_gate.weight", layer_idx),
-            ffn_up: format!("blk.{}.ffn_up.weight", layer_idx),
-            ffn_down: format!("blk.{}.ffn_down.weight", layer_idx),
-        }
-    }
 }
 
 /// Timing statistics for an operation
@@ -295,9 +256,13 @@ impl ForwardExecutor {
                 config.n_layers
             ];
 
-        // Pre-compute layer weight names
-        let layer_weights: Vec<LayerWeightNames> =
-            (0..config.n_layers).map(LayerWeightNames::new).collect();
+        // Pre-compute layer weight names based on architecture
+        let attention_type = config.attention_type;
+        let layer_weights: Vec<LayerWeightNames> = (0..config.n_layers)
+            .map(|layer_idx| {
+                LayerWeightNames::from_arch(layer_idx, attention_type)
+            })
+            .collect();
 
         // Pre-allocate batch buffers for max batch size
         // Use 512 as default max_batch to avoid resize during prefill

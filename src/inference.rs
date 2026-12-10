@@ -18,4 +18,6 @@ pub use input::{
     QuantFormat, QuantizedInput, QuantizedInputBatch, quantize_input_batch,
     quantize_input_to,
 };
-pub use simple_model::{ModelConfig, SimpleModel};
+pub use simple_model::{
+    AttentionType, LayerWeightNames, ModelConfig, SimpleModel,
+};
