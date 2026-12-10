@@ -329,6 +329,14 @@ name = "gemm_scale"
 path = "tools/gemm_scale.rs"
 
 [[bin]]
+name = "gemm_iq4_xs"
+path = "tools/gemm_iq4_xs.rs"
+
+[[bin]]
+name = "iq4_xs_interleaved_vs_standard"
+path = "tools/iq4_xs_interleaved_vs_standard.rs"
+
+[[bin]]
 name = "q6k_vecdot_bench"
 path = "tools/q6k_vecdot_bench.rs"
 

@@ -2332,30 +2332,37 @@ impl ForwardExecutor {
             return Ok(());
         }
 
-        // Check if interleaved GEMM is applicable for Q8_K format (Q4_K, Q5_K, Q6_K, IQ4_XS)
-        // Requirements: n_tokens % 4 == 0 and all out_features % 8 == 0
-        // Performance: Interleaved GEMM is ~57% faster than standard GEMM
+        // Use kernel dispatch system to select optimal path
+        // Each kernel decides if it can handle the request based on format, size, and performance
+        use crate::backend::arm::gemm_dispatch::{
+            GemmKernel, InputType, select_gemm_kernel,
+        };
+
+        // Check if interleaved GEMM is applicable
         let can_use_interleaved = n_tokens % 4 == 0
             && outputs.iter().all(|o| o.len() % n_tokens == 0)
             && outputs.iter().all(|o| (o.len() / n_tokens) % 8 == 0);
 
         if can_use_interleaved {
-            // Check all weight types are supported for interleaved GEMM
-            let all_supported = weight_names.iter().all(|name| {
+            // Use dispatch system to check if interleaved is preferred for all weights
+            let all_prefer_interleaved = weight_names.iter().all(|name| {
                 if let Some(tensor) = self.model.get_tensor_meta(name) {
-                    matches!(
+                    let out_features = outputs[0].len() / n_tokens;
+                    let kernel = select_gemm_kernel(
                         tensor.quant_type,
-                        QuantType::Q4_K
-                            | QuantType::Q5_K
-                            | QuantType::Q6_K
-                            | QuantType::IQ4_XS
-                    )
+                        InputType::Q8_K,
+                        out_features,
+                        in_features,
+                        n_tokens,
+                        self.n_threads_batch,
+                    );
+                    kernel == GemmKernel::Interleaved
                 } else {
                     false
                 }
             });
 
-            if all_supported {
+            if all_prefer_interleaved {
                 return self.linear_gemm_batch_interleaved(
                     in_features,
                     n_tokens,
