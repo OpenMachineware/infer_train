@@ -287,10 +287,11 @@ pub unsafe fn vec_dot_q4_k_q8_k_neon(
             vmull_s16(vget_low_s16(q8sums), vget_low_s16(mins)),
             vmull_s16(vget_high_s16(q8sums), vget_high_s16(mins)),
         );
-        let min_sum = vaddvq_s32(prod);
+        // Immediately subtract min contribution (like reference)
+        sum -= dmin * vaddvq_s32(prod) as f32;
 
-        // Get scales from utmp
-        let scales = utmp.as_ptr() as *const u8;
+        // Get scales from utmp (as slice for array indexing)
+        let scales = std::slice::from_raw_parts(utmp.as_ptr() as *const u8, 16);
 
         let mut q4 = x_i.qs.as_ptr();
         let mut q8 = y_i.qs.as_ptr();
@@ -312,8 +313,8 @@ pub unsafe fn vec_dot_q4_k_q8_k_neon(
             // Chained SDOT
             let p1 =
                 vdotq_s32(vdotq_s32(vzero, q4l_0, q8bytes.0), q4l_1, q8bytes.1);
-            // Indexed access: scales[2*j+0]
-            sumi1 += vaddvq_s32(p1) * *scales.add(2 * j) as i32;
+            // Array indexing like reference: scales[2*j+0]
+            sumi1 += vaddvq_s32(p1) * scales[2 * j] as i32;
 
             // Second q8 load for high nibbles
             let q8bytes = vld1q_s8_x2(q8);
@@ -325,11 +326,12 @@ pub unsafe fn vec_dot_q4_k_q8_k_neon(
             // Chained SDOT
             let p2 =
                 vdotq_s32(vdotq_s32(vzero, q4h_0, q8bytes.0), q4h_1, q8bytes.1);
-            // Indexed access: scales[2*j+1]
-            sumi2 += vaddvq_s32(p2) * *scales.add(2 * j + 1) as i32;
+            // Array indexing like reference: scales[2*j+1]
+            sumi2 += vaddvq_s32(p2) * scales[2 * j + 1] as i32;
         }
 
-        sum += d * (sumi1 + sumi2) as f32 - dmin * min_sum as f32;
+        // Immediately add block contribution (like reference)
+        sum += d * (sumi1 + sumi2) as f32;
     }
 
     sum
@@ -434,23 +436,22 @@ pub unsafe fn vec_dot_q5_k_q8_k_neon(
             let q5bytes_3 =
                 vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(q5bits.1, 4), q5h_3));
 
-            // Chained SDOT, with scale pointer increment
-            let scale0 = *scales;
-            scales = scales.add(1);
+            // Chained SDOT, with scale pointer increment (like reference: *scales++)
             sumi += vaddvq_s32(vdotq_s32(
                 vdotq_s32(mzero, q5bytes_0, q8bytes.0),
                 q5bytes_1,
                 q8bytes.1,
-            )) * scale0 as i32;
-            let scale1 = *scales;
+            )) * *scales.add(0) as i32;
             scales = scales.add(1);
             sumi += vaddvq_s32(vdotq_s32(
                 vdotq_s32(mzero, q5bytes_2, q8bytes.2),
                 q5bytes_3,
                 q8bytes.3,
-            )) * scale1 as i32;
+            )) * *scales.add(0) as i32;
+            scales = scales.add(1);
         }
 
+        // Combine all contributions at once (like reference)
         sumf += d * sumi as f32 - dmin * sumi_mins as f32;
     }
 
