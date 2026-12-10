@@ -478,3 +478,23 @@ path = "tools/kernel_vs_prefill.rs"
 [[bin]]
 name = "test_q4_0_iq4_nl_interleaved"
 path = "tests/test_q4_0_iq4_nl_interleaved.rs"
+
+[[bin]]
+name = "vecdot_q4k_bench"
+path = "tools/vecdot_q4k_bench.rs"
+
+[[bin]]
+name = "vecdot_correctness"
+path = "tools/vecdot_correctness.rs"
+
+[[bin]]
+name = "vecdot_debug"
+path = "tools/vecdot_debug.rs"
+
+[[bin]]
+name = "vecdot_calc"
+path = "tools/vecdot_calc.rs"
+
+[[bin]]
+name = "vecdot_all_bench"
+path = "tools/vecdot_all_bench.rs"
