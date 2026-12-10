@@ -2368,63 +2368,8 @@ impl ForwardExecutor {
         let nb = in_features / QK_K;
         let q8_k_input = &self.quant_buf_batch.q8_k;
 
-        // Optimized path for single GEMM: use mul_mat directly
-        // This avoids all allocation overhead
-        if weight_names.len() == 1 {
-            let tensor = self
-                .model
-                .get_tensor_meta(weight_names[0])
-                .ok_or(format!("Weight '{}' not found", weight_names[0]))?;
-
-            let weight_data = self.model.get_tensor(weight_names[0]).ok_or(
-                format!("Weight data '{}' not found", weight_names[0]),
-            )?;
-
-            let stride = tensor.strides.get(1).copied().unwrap_or(0) as usize;
-            let out_features = outputs[0].len() / n_tokens;
-            let quant_type = tensor.quant_type;
-
-            // Call the appropriate mul_mat function directly
-            return match quant_type {
-                crate::types::QuantType::Q4_K => {
-                    crate::backend::arm::gemm::mul_mat_q4_k(
-                        weight_data,
-                        stride,
-                        q8_k_input,
-                        outputs[0],
-                        out_features,
-                        in_features,
-                        n_tokens,
-                        self.n_threads,
-                    )
-                }
-                crate::types::QuantType::Q5_K => {
-                    crate::backend::arm::gemm::mul_mat_q5_k(
-                        weight_data,
-                        stride,
-                        q8_k_input,
-                        outputs[0],
-                        out_features,
-                        in_features,
-                        n_tokens,
-                        self.n_threads,
-                    )
-                }
-                crate::types::QuantType::Q6_K => {
-                    crate::backend::arm::gemm::mul_mat_q6_k(
-                        weight_data,
-                        stride,
-                        q8_k_input,
-                        outputs[0],
-                        out_features,
-                        in_features,
-                        n_tokens,
-                        self.n_threads,
-                    )
-                }
-                _ => Err(format!("Unsupported quant type: {:?}", quant_type)),
-            };
-        }
+        // Use interleaved GEMM for better performance
+        // (removed single GEMM shortcut to ensure interleaved path is used)
 
         // Multi-GEMM path: use arena to avoid heap allocation
         let n_ops = weight_names.len();
