@@ -8,8 +8,8 @@ use std::cell::RefCell;
 use crate::backend::arm::{
     activation::silu_f32_inplace,
     flash_attn::{
-        flash_attn_f32, flash_attn_multihead_causal_tiled,
-        flash_attn_q8_0_optimized,
+        flash_attn_f16, flash_attn_f32, flash_attn_multihead_causal_tiled,
+        flash_attn_multihead_causal_tiled_f16, flash_attn_q8_0_optimized,
     },
     linear, quant, rms_norm,
     rope::rope_f32_inplace,
@@ -127,15 +127,14 @@ impl TimingStats {
 /// Forward executor for single-token generation
 pub struct ForwardExecutor {
     pub model: SimpleModel,
-    /// KV cache: [layer][seq_pos][head][dim] for key and value (FP32, for backward compatibility)
-    pub kv_cache_k: Vec<Vec<f32>>,
-    pub kv_cache_v: Vec<Vec<f32>>,
-    /// Quantized KV cache: [layer][position][block] in Q8_0 format
-    /// Each layer has separate K and V caches
+    /// KV cache type (F16 or Q8_0)
+    pub(crate) kv_cache_type: KvCacheType,
+    /// F16 KV cache: [layer][position][head][dim] stored as f16 values
+    pub(crate) kv_cache_k: Vec<Vec<half::f16>>,
+    pub(crate) kv_cache_v: Vec<Vec<half::f16>>,
+    /// Q8_0 KV cache: [layer][position][block] for quantized format
     pub(crate) kv_cache_k_q8: Vec<Vec<crate::types::BlockQ8_0>>,
     pub(crate) kv_cache_v_q8: Vec<Vec<crate::types::BlockQ8_0>>,
-    /// Whether to use quantized KV cache
-    pub(crate) use_quant_kv: bool,
     pub(crate) kv_capacity: usize,
     pub seq_pos: usize,
     pub(crate) quant_buf: QuantizedInput,
@@ -188,13 +187,34 @@ pub struct ForwardExecutor {
 
 impl ForwardExecutor {
     pub fn new(model: SimpleModel) -> Self {
-        Self::new_with_threads(model, 0, 0) // Use optimal_threads() for decode
+        Self::new_with_threads_and_kv_type(model, 0, 0, KvCacheType::default())
     }
 
     pub fn new_with_threads(
         model: SimpleModel,
         n_threads: usize,
         n_threads_batch: usize,
+    ) -> Self {
+        Self::new_with_threads_and_kv_type(
+            model,
+            n_threads,
+            n_threads_batch,
+            KvCacheType::default(),
+        )
+    }
+
+    pub fn new_with_kv_type(
+        model: SimpleModel,
+        kv_cache_type: KvCacheType,
+    ) -> Self {
+        Self::new_with_threads_and_kv_type(model, 0, 0, kv_cache_type)
+    }
+
+    pub fn new_with_threads_and_kv_type(
+        model: SimpleModel,
+        n_threads: usize,
+        n_threads_batch: usize,
+        kv_cache_type: KvCacheType,
     ) -> Self {
         let config = model.config().clone();
 
@@ -222,10 +242,12 @@ impl ForwardExecutor {
 
         // Start with small capacity, expand on demand
         let initial_capacity = 512.min(config.context_length);
+
+        // F16 KV cache (default)
         let kv_cache_k =
             vec![
                 vec![
-                    0.0f32;
+                    half::f16::ZERO;
                     config.n_kv_heads * initial_capacity * config.head_dim()
                 ];
                 config.n_layers
@@ -233,13 +255,13 @@ impl ForwardExecutor {
         let kv_cache_v =
             vec![
                 vec![
-                    0.0f32;
+                    half::f16::ZERO;
                     config.n_kv_heads * initial_capacity * config.head_dim()
                 ];
                 config.n_layers
             ];
 
-        // Quantized KV cache (Q8_0 format)
+        // Q8_0 KV cache (only used when kv_cache_type == Q8_0)
         let nb_per_pos =
             (config.head_dim() + crate::types::QK8_0 - 1) / crate::types::QK8_0;
         let kv_cache_k_q8 =
@@ -300,11 +322,11 @@ impl ForwardExecutor {
 
         Self {
             model,
+            kv_cache_type,
             kv_cache_k,
             kv_cache_v,
             kv_cache_k_q8,
             kv_cache_v_q8,
-            use_quant_kv: true, // Enable optimized quantized KV cache
             kv_capacity: initial_capacity,
             seq_pos: 0,
             quant_buf: QuantizedInput::new(),
@@ -373,11 +395,11 @@ impl ForwardExecutor {
             for layer in 0..config.n_layers {
                 self.kv_cache_k[layer].resize(
                     config.n_kv_heads * new_capacity * config.head_dim(),
-                    0.0,
+                    half::f16::ZERO,
                 );
                 self.kv_cache_v[layer].resize(
                     config.n_kv_heads * new_capacity * config.head_dim(),
-                    0.0,
+                    half::f16::ZERO,
                 );
 
                 // Also resize quantized KV cache
@@ -399,10 +421,10 @@ impl ForwardExecutor {
     pub fn reset(&mut self) {
         self.seq_pos = 0;
         for layer in &mut self.kv_cache_k {
-            layer.fill(0.0);
+            layer.fill(half::f16::ZERO);
         }
         for layer in &mut self.kv_cache_v {
-            layer.fill(0.0);
+            layer.fill(half::f16::ZERO);
         }
         for layer in &mut self.kv_cache_k_q8 {
             for block in layer.iter_mut() {
@@ -511,11 +533,11 @@ impl ForwardExecutor {
             for layer in 0..config.n_layers {
                 self.kv_cache_k[layer].resize(
                     config.n_kv_heads * new_capacity * config.head_dim(),
-                    0.0,
+                    half::f16::ZERO,
                 );
                 self.kv_cache_v[layer].resize(
                     config.n_kv_heads * new_capacity * config.head_dim(),
-                    0.0,
+                    half::f16::ZERO,
                 );
             }
             self.kv_capacity = new_capacity;
@@ -1221,23 +1243,33 @@ impl ForwardExecutor {
                 let src_offset =
                     token_idx * n_kv_heads * head_dim + h * head_dim;
                 let dst_offset = h * self.kv_capacity * head_dim + kv_offset;
-                self.kv_cache_k[layer_idx][dst_offset..dst_offset + head_dim]
-                    .copy_from_slice(
-                        &k_normed[src_offset..src_offset + head_dim],
-                    );
-                self.kv_cache_v[layer_idx][dst_offset..dst_offset + head_dim]
-                    .copy_from_slice(
-                        &v[token_idx * n_kv_heads * head_dim + h * head_dim
-                            ..token_idx * n_kv_heads * head_dim
-                                + (h + 1) * head_dim],
-                    );
+
+                // Convert F32 to F16 for KV cache storage
+                for (i, &val) in k_normed[src_offset..src_offset + head_dim]
+                    .iter()
+                    .enumerate()
+                {
+                    self.kv_cache_k[layer_idx][dst_offset + i] =
+                        half::f16::from_f32(val);
+                }
+                for (i, &val) in v[token_idx * n_kv_heads * head_dim
+                    + h * head_dim
+                    ..token_idx * n_kv_heads * head_dim + (h + 1) * head_dim]
+                    .iter()
+                    .enumerate()
+                {
+                    self.kv_cache_v[layer_idx][dst_offset + i] =
+                        half::f16::from_f32(val);
+                }
             }
         }
         self.time_op("kv_cache", t_kv.elapsed().as_micros() as u64);
 
         // Batch attention using tiled flash attention (optimized for prefill)
+        // Use F16 KV cache directly with fused F32·F16 vec_dot
         let t_attn = std::time::Instant::now();
-        flash_attn_multihead_causal_tiled(
+
+        flash_attn_multihead_causal_tiled_f16(
             q_normed,
             &self.kv_cache_k[layer_idx],
             &self.kv_cache_v[layer_idx],
@@ -1477,14 +1509,23 @@ impl ForwardExecutor {
             let src_offset = h * head_dim;
             let dst_offset = h * self.kv_capacity * head_dim + kv_head_offset;
 
-            if !self.use_quant_kv {
-                self.kv_cache_k[layer_idx][dst_offset..dst_offset + head_dim]
-                    .copy_from_slice(&k[src_offset..src_offset + head_dim]);
-                self.kv_cache_v[layer_idx][dst_offset..dst_offset + head_dim]
-                    .copy_from_slice(&v[src_offset..src_offset + head_dim]);
+            if self.kv_cache_type == KvCacheType::F16 {
+                // Convert F32 to F16 for KV cache storage
+                for (i, &val) in
+                    k[src_offset..src_offset + head_dim].iter().enumerate()
+                {
+                    self.kv_cache_k[layer_idx][dst_offset + i] =
+                        half::f16::from_f32(val);
+                }
+                for (i, &val) in
+                    v[src_offset..src_offset + head_dim].iter().enumerate()
+                {
+                    self.kv_cache_v[layer_idx][dst_offset + i] =
+                        half::f16::from_f32(val);
+                }
             }
 
-            if self.use_quant_kv {
+            if self.kv_cache_type == KvCacheType::Q8_0 {
                 let q8_offset = h * self.kv_capacity * nb_per_pos
                     + self.seq_pos * nb_per_pos;
 
@@ -1505,7 +1546,7 @@ impl ForwardExecutor {
         // Flash attention
         let mut attn_output = vec![0.0f32; n_heads * head_dim];
 
-        if self.use_quant_kv {
+        if self.kv_cache_type == KvCacheType::Q8_0 {
             for h in 0..n_heads {
                 let kv_head_idx = h * n_kv_heads / n_heads;
                 let q8_offset = kv_head_idx * self.kv_capacity * nb_per_pos;
@@ -1523,17 +1564,18 @@ impl ForwardExecutor {
                 );
             }
         } else {
+            // F16 KV cache - use fused F16 flash attention (no conversion needed)
             for h in 0..n_heads {
                 let kv_head_idx = h * n_kv_heads / n_heads;
-                let k_cache = &self.kv_cache_k[layer_idx]
-                    [kv_head_idx * self.kv_capacity * head_dim..];
-                let v_cache = &self.kv_cache_v[layer_idx]
-                    [kv_head_idx * self.kv_capacity * head_dim..];
+                let cache_offset = kv_head_idx * self.kv_capacity * head_dim;
 
-                flash_attn_f32(
+                // Direct F16 flash attention (avoids conversion overhead)
+                flash_attn_f16(
                     &q[h * head_dim..(h + 1) * head_dim],
-                    &k_cache[..(self.seq_pos + 1) * head_dim],
-                    &v_cache[..(self.seq_pos + 1) * head_dim],
+                    &self.kv_cache_k[layer_idx][cache_offset
+                        ..cache_offset + (self.seq_pos + 1) * head_dim],
+                    &self.kv_cache_v[layer_idx][cache_offset
+                        ..cache_offset + (self.seq_pos + 1) * head_dim],
                     None,
                     &mut attn_output[h * head_dim..(h + 1) * head_dim],
                     head_dim,
@@ -1753,10 +1795,19 @@ impl ForwardExecutor {
             let v_dst_offset =
                 h * self.kv_capacity * v_head_dim + v_head_offset;
 
-            self.kv_cache_k[layer_idx][k_dst_offset..k_dst_offset + head_dim]
-                .copy_from_slice(&k[k_src_offset..k_src_offset + head_dim]);
-            self.kv_cache_v[layer_idx][v_dst_offset..v_dst_offset + v_head_dim]
-                .copy_from_slice(&v[v_src_offset..v_src_offset + v_head_dim]);
+            // Convert F32 to F16 for KV cache storage
+            for (i, &val) in
+                k[k_src_offset..k_src_offset + head_dim].iter().enumerate()
+            {
+                self.kv_cache_k[layer_idx][k_dst_offset + i] =
+                    half::f16::from_f32(val);
+            }
+            for (i, &val) in
+                v[v_src_offset..v_src_offset + v_head_dim].iter().enumerate()
+            {
+                self.kv_cache_v[layer_idx][v_dst_offset + i] =
+                    half::f16::from_f32(val);
+            }
         }
 
         // Step 8: Flash attention
@@ -1765,15 +1816,19 @@ impl ForwardExecutor {
 
         for h in 0..n_heads {
             let kv_head_idx = h * n_kv_heads / n_heads;
-            let k_cache = &self.kv_cache_k[layer_idx]
-                [kv_head_idx * self.kv_capacity * head_dim..];
-            let v_cache = &self.kv_cache_v[layer_idx]
-                [kv_head_idx * self.kv_capacity * v_head_dim..];
+            let k_cache_offset = kv_head_idx * self.kv_capacity * head_dim;
+            let v_cache_offset = kv_head_idx * self.kv_capacity * v_head_dim;
 
-            flash_attn_f32(
+            // Use F16 KV cache directly with fused F32·F16 vec_dot
+            let k_head = &self.kv_cache_k[layer_idx][k_cache_offset
+                ..k_cache_offset + (self.seq_pos + 1) * head_dim];
+            let v_head = &self.kv_cache_v[layer_idx][v_cache_offset
+                ..v_cache_offset + (self.seq_pos + 1) * v_head_dim];
+
+            flash_attn_f16(
                 &q[h * head_dim..(h + 1) * head_dim],
-                &k_cache[..(self.seq_pos + 1) * head_dim],
-                &v_cache[..(self.seq_pos + 1) * v_head_dim],
+                k_head,
+                v_head,
                 None,
                 &mut attn_output[h * v_head_dim..(h + 1) * v_head_dim],
                 head_dim,

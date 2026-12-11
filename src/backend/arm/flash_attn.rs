@@ -2,9 +2,39 @@
 // Copyright 2026 Jia Liu
 
 // Flash Attention using online softmax algorithm (NEON optimized)
+//
+// Supported KV cache formats:
+// - F32: flash_attn_f32 (debug reference)
+// - F16: flash_attn_f16 (fused F32·F16 vec_dot via NEON fcvtl)
+// - Q8_0: flash_attn_q8_0 / flash_attn_q8_0_optimized
+//
+// TODO: K-quants flash attention for general-purpose engine completeness:
+// - Q4_0, Q4_1: 4-bit quantization with scale (optional)
+// - Q5_0, Q5_1: 5-bit quantization (optional)
+// - Q4_K, Q5_K, Q6_K: K-quant superblocks (optional)
+// These formats are rarely used for KV cache in practice (llama.cpp defaults to F16),
+// but may be needed for maximum memory efficiency on constrained devices.
 
 #[cfg(target_arch = "aarch64")]
 use std::arch::aarch64::*;
+
+/// Load 4 fp16 values and convert to float32x4_t using NEON fcvtl instruction
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn vld1q_f16_to_f32(ptr: *const half::f16) -> float32x4_t {
+    // Load 4 fp16 values (8 bytes) as uint8x8_t, then convert to float32x4_t
+    let data = vld1_u8(ptr as *const u8);
+    let f16_vec = vreinterpret_u16_u8(data);
+    // Use inline asm for fcvtl which converts 4xf16 to 4xf32
+    let result: float32x4_t;
+    std::arch::asm!(
+        "fcvtl {result:v}.4s, {f16:v}.4h",
+        f16 = in(vreg) f16_vec,
+        result = out(vreg) result,
+        options(nomem, preserves_flags)
+    );
+    result
+}
 
 /// Fast NEON exp approximation (adapted from reference/ARM)
 /// Maximum error ~1.5 ULPs, numbers above 88.38 flush to inf, below -103.97 flush to zero
@@ -174,21 +204,38 @@ pub fn flash_attn_f32(
             let k_vs: f32;
 
             // Use NEON exp for better performance
-            let diff_vec = if kq > m {
+            // Handle special case: exp(-inf) = 0
+            let diff = if kq > m {
                 m = kq;
-                vdupq_n_f32(m_old - m)
+                m_old - m
             } else {
-                vdupq_n_f32(kq - m)
+                kq - m
             };
-            let exp_result = neon_expf(diff_vec);
-            let exp_val = vaddvq_f32(exp_result);
 
-            if kq > m_old {
-                m_scale = exp_val;
-                k_vs = 1.0;
+            if diff == f32::NEG_INFINITY {
+                // exp(-inf) = 0
+                if kq > m_old {
+                    m_scale = 0.0;
+                    k_vs = 1.0;
+                } else {
+                    m_scale = 1.0;
+                    k_vs = 0.0;
+                }
             } else {
-                m_scale = 1.0;
-                k_vs = exp_val;
+                let diff_vec = vdupq_n_f32(diff);
+                let exp_result = neon_expf(diff_vec);
+                // vdupq_n_f32 creates a vector with 4 identical values
+                // neon_expf returns a vector with 4 identical exp values
+                // We only need the first element (not sum of all 4)
+                let exp_val = vgetq_lane_f32(exp_result, 0);
+
+                if kq > m_old {
+                    m_scale = exp_val;
+                    k_vs = 1.0;
+                } else {
+                    m_scale = 1.0;
+                    k_vs = exp_val;
+                }
             }
 
             // Scale output using NEON
@@ -390,6 +437,310 @@ mod tests {
 
 use crate::types::{BlockQ8_0, QK8_0, fp16_to_fp32};
 
+/// Flash Attention with F16 KV cache
+/// K and V are stored as F16, Q is FP32
+/// Uses fused F32·F16 dot product for K, converts V to F32 for accumulation
+#[cfg(target_arch = "aarch64")]
+pub fn flash_attn_f16(
+    q: &[f32],
+    k_cache: &[half::f16],
+    v_cache: &[half::f16],
+    mask: Option<&[f32]>,
+    output: &mut [f32],
+    head_dim: usize,
+    n_kv: usize,
+    scale: f32,
+) {
+    assert_eq!(q.len(), head_dim);
+    assert_eq!(k_cache.len(), n_kv * head_dim);
+    assert_eq!(v_cache.len(), n_kv * head_dim);
+    assert_eq!(output.len(), head_dim);
+    assert!(head_dim % 4 == 0, "head_dim must be multiple of 4 for NEON");
+
+    unsafe {
+        // Initialize output to zero
+        let np = head_dim & !15;
+        let mut i = 0;
+        while i < np {
+            vst1q_f32(output.as_mut_ptr().add(i), vdupq_n_f32(0.0));
+            vst1q_f32(output.as_mut_ptr().add(i + 4), vdupq_n_f32(0.0));
+            vst1q_f32(output.as_mut_ptr().add(i + 8), vdupq_n_f32(0.0));
+            vst1q_f32(output.as_mut_ptr().add(i + 12), vdupq_n_f32(0.0));
+            i += 16;
+        }
+        for j in np..head_dim {
+            output[j] = 0.0;
+        }
+
+        let mut m = f32::NEG_INFINITY;
+        let mut s = 0.0f32;
+
+        for i_kv in 0..n_kv {
+            let k_row = k_cache.as_ptr().add(i_kv * head_dim);
+            let v_row = v_cache.as_ptr().add(i_kv * head_dim);
+
+            // Prefetch next K and V rows
+            if i_kv + 8 < n_kv {
+                use std::arch::asm;
+                asm!(
+                    "prfm pldl1keep, [{0}]",
+                    "prfm pldl1keep, [{1}]",
+                    in(reg) k_cache.as_ptr().add((i_kv + 8) * head_dim),
+                    in(reg) v_cache.as_ptr().add((i_kv + 8) * head_dim),
+                    options(nomem, preserves_flags)
+                );
+            }
+
+            // Fused F32·F16 dot product using fcvtl to convert F16 to F32 in registers
+            let mut sum0 = vdupq_n_f32(0.0);
+            let mut sum1 = vdupq_n_f32(0.0);
+            let mut sum2 = vdupq_n_f32(0.0);
+            let mut sum3 = vdupq_n_f32(0.0);
+
+            let mut d = 0;
+            while d < np {
+                // Load 4 F32 values of Q
+                let qv0 = vld1q_f32(q.as_ptr().add(d));
+                let qv1 = vld1q_f32(q.as_ptr().add(d + 4));
+                let qv2 = vld1q_f32(q.as_ptr().add(d + 8));
+                let qv3 = vld1q_f32(q.as_ptr().add(d + 12));
+
+                // Load 4 F16 values and convert to F32 using fcvtl
+                let kv_f16_0 = vld1q_f16_to_f32(k_row.add(d));
+                let kv_f16_1 = vld1q_f16_to_f32(k_row.add(d + 4));
+                let kv_f16_2 = vld1q_f16_to_f32(k_row.add(d + 8));
+                let kv_f16_3 = vld1q_f16_to_f32(k_row.add(d + 12));
+
+                sum0 = vmlaq_f32(sum0, qv0, kv_f16_0);
+                sum1 = vmlaq_f32(sum1, qv1, kv_f16_1);
+                sum2 = vmlaq_f32(sum2, qv2, kv_f16_2);
+                sum3 = vmlaq_f32(sum3, qv3, kv_f16_3);
+                d += 16;
+            }
+
+            sum0 = vaddq_f32(sum0, sum1);
+            sum2 = vaddq_f32(sum2, sum3);
+            sum0 = vaddq_f32(sum0, sum2);
+            let mut kq = vaddvq_f32(sum0);
+
+            // Handle remainder
+            for j in np..head_dim {
+                kq += q[j] * (*k_row.add(j)).to_f32();
+            }
+
+            kq *= scale;
+
+            // Apply mask
+            if let Some(mask) = mask {
+                kq += mask[i_kv];
+                if mask[i_kv] == f32::NEG_INFINITY {
+                    continue;
+                }
+            }
+
+            let m_old = m;
+            let m_scale: f32;
+            let k_vs: f32;
+
+            let diff = if kq > m {
+                m = kq;
+                m_old - m
+            } else {
+                kq - m
+            };
+
+            if diff == f32::NEG_INFINITY {
+                if kq > m_old {
+                    m_scale = 0.0;
+                    k_vs = 1.0;
+                } else {
+                    m_scale = 1.0;
+                    k_vs = 0.0;
+                }
+            } else {
+                let diff_vec = vdupq_n_f32(diff);
+                let exp_result = neon_expf(diff_vec);
+                let exp_val = vgetq_lane_f32(exp_result, 0);
+
+                if kq > m_old {
+                    m_scale = exp_val;
+                    k_vs = 1.0;
+                } else {
+                    m_scale = 1.0;
+                    k_vs = exp_val;
+                }
+            }
+
+            // Scale output
+            let m_scale_vec = vdupq_n_f32(m_scale);
+            d = 0;
+            while d < np {
+                let out0 = vld1q_f32(output.as_ptr().add(d));
+                vst1q_f32(
+                    output.as_mut_ptr().add(d),
+                    vmulq_f32(out0, m_scale_vec),
+                );
+                let out1 = vld1q_f32(output.as_ptr().add(d + 4));
+                vst1q_f32(
+                    output.as_mut_ptr().add(d + 4),
+                    vmulq_f32(out1, m_scale_vec),
+                );
+                let out2 = vld1q_f32(output.as_ptr().add(d + 8));
+                vst1q_f32(
+                    output.as_mut_ptr().add(d + 8),
+                    vmulq_f32(out2, m_scale_vec),
+                );
+                let out3 = vld1q_f32(output.as_ptr().add(d + 12));
+                vst1q_f32(
+                    output.as_mut_ptr().add(d + 12),
+                    vmulq_f32(out3, m_scale_vec),
+                );
+                d += 16;
+            }
+            for j in np..head_dim {
+                output[j] *= m_scale;
+            }
+
+            // Accumulate V * k_vs (convert F16 to F32 on the fly)
+            let k_vs_vec = vdupq_n_f32(k_vs);
+            d = 0;
+            while d < np {
+                // Load and convert F16 V to F32
+                let vv_f16_0 = vld1q_f16_to_f32(v_row.add(d));
+                let vv_f16_1 = vld1q_f16_to_f32(v_row.add(d + 4));
+                let vv_f16_2 = vld1q_f16_to_f32(v_row.add(d + 8));
+                let vv_f16_3 = vld1q_f16_to_f32(v_row.add(d + 12));
+
+                let out0 = vld1q_f32(output.as_ptr().add(d));
+                vst1q_f32(
+                    output.as_mut_ptr().add(d),
+                    vmlaq_f32(out0, vv_f16_0, k_vs_vec),
+                );
+                let out1 = vld1q_f32(output.as_ptr().add(d + 4));
+                vst1q_f32(
+                    output.as_mut_ptr().add(d + 4),
+                    vmlaq_f32(out1, vv_f16_1, k_vs_vec),
+                );
+                let out2 = vld1q_f32(output.as_ptr().add(d + 8));
+                vst1q_f32(
+                    output.as_mut_ptr().add(d + 8),
+                    vmlaq_f32(out2, vv_f16_2, k_vs_vec),
+                );
+                let out3 = vld1q_f32(output.as_ptr().add(d + 12));
+                vst1q_f32(
+                    output.as_mut_ptr().add(d + 12),
+                    vmlaq_f32(out3, vv_f16_3, k_vs_vec),
+                );
+                d += 16;
+            }
+            for j in np..head_dim {
+                output[j] += (*v_row.add(j)).to_f32() * k_vs;
+            }
+
+            s = s * m_scale + k_vs;
+        }
+
+        // Normalize output
+        if s > 0.0 {
+            let inv_s = 1.0 / s;
+            let inv_s_vec = vdupq_n_f32(inv_s);
+            let mut d = 0;
+            while d < np {
+                let out0 = vld1q_f32(output.as_ptr().add(d));
+                vst1q_f32(
+                    output.as_mut_ptr().add(d),
+                    vmulq_f32(out0, inv_s_vec),
+                );
+                let out1 = vld1q_f32(output.as_ptr().add(d + 4));
+                vst1q_f32(
+                    output.as_mut_ptr().add(d + 4),
+                    vmulq_f32(out1, inv_s_vec),
+                );
+                let out2 = vld1q_f32(output.as_ptr().add(d + 8));
+                vst1q_f32(
+                    output.as_mut_ptr().add(d + 8),
+                    vmulq_f32(out2, inv_s_vec),
+                );
+                let out3 = vld1q_f32(output.as_ptr().add(d + 12));
+                vst1q_f32(
+                    output.as_mut_ptr().add(d + 12),
+                    vmulq_f32(out3, inv_s_vec),
+                );
+                d += 16;
+            }
+            for j in np..head_dim {
+                output[j] *= inv_s;
+            }
+        }
+    }
+}
+
+/// Fallback F16 flash attention for non-NEON platforms
+#[cfg(not(target_arch = "aarch64"))]
+pub fn flash_attn_f16(
+    q: &[f32],
+    k_cache: &[half::f16],
+    v_cache: &[half::f16],
+    mask: Option<&[f32]>,
+    output: &mut [f32],
+    head_dim: usize,
+    n_kv: usize,
+    scale: f32,
+) {
+    assert_eq!(q.len(), head_dim);
+    assert_eq!(k_cache.len(), n_kv * head_dim);
+    assert_eq!(v_cache.len(), n_kv * head_dim);
+    assert_eq!(output.len(), head_dim);
+
+    for i in 0..head_dim {
+        output[i] = 0.0;
+    }
+
+    let mut m = f32::NEG_INFINITY;
+    let mut s = 0.0f32;
+
+    for i_kv in 0..n_kv {
+        let mut kq = 0.0f32;
+        for d in 0..head_dim {
+            kq += q[d] * k_cache[i_kv * head_dim + d].to_f32();
+        }
+        kq *= scale;
+
+        if let Some(mask) = mask {
+            kq += mask[i_kv];
+            if mask[i_kv] == f32::NEG_INFINITY {
+                continue;
+            }
+        }
+
+        let m_old = m;
+        let m_scale: f32;
+        let k_vs: f32;
+
+        if kq > m {
+            m = kq;
+            m_scale = (m_old - m).exp();
+            k_vs = 1.0;
+        } else {
+            m_scale = 1.0;
+            k_vs = (kq - m).exp();
+        }
+
+        for d in 0..head_dim {
+            output[d] = output[d] * m_scale
+                + v_cache[i_kv * head_dim + d].to_f32() * k_vs;
+        }
+
+        s = s * m_scale + k_vs;
+    }
+
+    if s > 0.0 {
+        for d in 0..head_dim {
+            output[d] /= s;
+        }
+    }
+}
+
 /// Flash Attention with Q8_0 quantized KV cache
 /// K and V are stored in Q8_0 format, Q is FP32
 #[cfg(target_arch = "aarch64")]
@@ -484,21 +835,33 @@ pub fn flash_attn_q8_0(
             let k_vs: f32;
 
             // Use NEON exp for better performance
-            let diff_vec = if kq > m {
+            let diff = if kq > m {
                 m = kq;
-                vdupq_n_f32(m_old - m)
+                m_old - m
             } else {
-                vdupq_n_f32(kq - m)
+                kq - m
             };
-            let exp_result = neon_expf(diff_vec);
-            let exp_val = vaddvq_f32(exp_result);
 
-            if kq > m_old {
-                m_scale = exp_val;
-                k_vs = 1.0;
+            if diff == f32::NEG_INFINITY {
+                if kq > m_old {
+                    m_scale = 0.0;
+                    k_vs = 1.0;
+                } else {
+                    m_scale = 1.0;
+                    k_vs = 0.0;
+                }
             } else {
-                m_scale = 1.0;
-                k_vs = exp_val;
+                let diff_vec = vdupq_n_f32(diff);
+                let exp_result = neon_expf(diff_vec);
+                let exp_val = vgetq_lane_f32(exp_result, 0);
+
+                if kq > m_old {
+                    m_scale = exp_val;
+                    k_vs = 1.0;
+                } else {
+                    m_scale = 1.0;
+                    k_vs = exp_val;
+                }
             }
 
             // Scale output
@@ -2816,4 +3179,369 @@ pub fn flash_attn_decode_parallel(
             &work as *const _ as *const u8,
         );
     }
+}
+
+// ============================================================================
+// F16 KV Cache Flash Attention (fused F32·F16 vec_dot)
+// ============================================================================
+
+const Q_TILE_SZ_F16: usize = 16;
+const KV_TILE_SZ_F16: usize = 32;
+
+/// Multi-head causal flash attention with F16 KV cache
+/// Uses fused F32·F16 vec_dot via NEON fcvtl instruction
+/// No global F16→F32 conversion - converts in small batches during vec_dot
+#[cfg(target_arch = "aarch64")]
+pub fn flash_attn_multihead_causal_tiled_f16(
+    q_batch: &[f32],       // [n_q, n_heads, head_dim]
+    k_cache: &[half::f16], // [n_kv_heads, max_seq, head_dim]
+    v_cache: &[half::f16], // [n_kv_heads, max_seq, head_dim]
+    output: &mut [f32],    // [n_q, n_heads, head_dim]
+    n_q: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    kv_offset: usize,
+    scale: f32,
+) {
+    use crate::backend::thread_pool::parallel_stealing_raw;
+
+    #[repr(C)]
+    struct WorkData {
+        q_batch: usize,
+        k_cache: usize,
+        v_cache: usize,
+        output: usize,
+        n_q: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        kv_offset: usize,
+        scale: f32,
+    }
+
+    let work = WorkData {
+        q_batch: q_batch.as_ptr() as usize,
+        k_cache: k_cache.as_ptr() as usize,
+        v_cache: v_cache.as_ptr() as usize,
+        output: output.as_mut_ptr() as usize,
+        n_q,
+        n_heads,
+        n_kv_heads,
+        head_dim,
+        kv_offset,
+        scale,
+    };
+
+    unsafe fn work_fn(h: usize, _tid: usize, data: *const u8) {
+        let work = &*(data as *const WorkData);
+        let q_batch = std::slice::from_raw_parts(
+            work.q_batch as *const f32,
+            work.n_q * work.n_heads * work.head_dim,
+        );
+        let k_cache = std::slice::from_raw_parts(
+            work.k_cache as *const half::f16,
+            work.n_kv_heads * (work.kv_offset + work.n_q) * work.head_dim,
+        );
+        let v_cache = std::slice::from_raw_parts(
+            work.v_cache as *const half::f16,
+            work.n_kv_heads * (work.kv_offset + work.n_q) * work.head_dim,
+        );
+        let output = std::slice::from_raw_parts_mut(
+            work.output as *mut f32,
+            work.n_q * work.n_heads * work.head_dim,
+        );
+
+        let kv_head_idx = h * work.n_kv_heads / work.n_heads;
+        let kv_len = work.kv_offset + work.n_q;
+
+        // Get K/V cache for this head
+        let k_head = &k_cache[kv_head_idx * kv_len * work.head_dim
+            ..(kv_head_idx + 1) * kv_len * work.head_dim];
+        let v_head = &v_cache[kv_head_idx * kv_len * work.head_dim
+            ..(kv_head_idx + 1) * kv_len * work.head_dim];
+
+        // Output for this head - use fixed-size stack array for typical head_dim
+        let head_out_size = work.n_q * work.head_dim;
+
+        // For typical sizes (n_q <= 16, head_dim <= 128), use stack array
+        if head_out_size <= 16 * 128 {
+            let mut out_head: [f32; 16 * 128] = [0.0; 16 * 128];
+
+            flash_attn_causal_tiled_direct_f16(
+                q_batch,
+                work.n_heads,
+                h,
+                work.head_dim,
+                k_head,
+                v_head,
+                &mut out_head[..head_out_size],
+                work.n_q,
+                work.kv_offset,
+                work.scale,
+            );
+
+            // Write back to output (interleaved format)
+            for iq in 0..work.n_q {
+                let src_offset = iq * work.head_dim;
+                let dst_offset =
+                    iq * work.n_heads * work.head_dim + h * work.head_dim;
+                output[dst_offset..dst_offset + work.head_dim].copy_from_slice(
+                    &out_head[src_offset..src_offset + work.head_dim],
+                );
+            }
+        } else {
+            // Fallback to heap for large sizes
+            let mut out_head = vec![0.0f32; head_out_size];
+
+            flash_attn_causal_tiled_direct_f16(
+                q_batch,
+                work.n_heads,
+                h,
+                work.head_dim,
+                k_head,
+                v_head,
+                &mut out_head,
+                work.n_q,
+                work.kv_offset,
+                work.scale,
+            );
+
+            // Write back to output (interleaved format)
+            for iq in 0..work.n_q {
+                let src_offset = iq * work.head_dim;
+                let dst_offset =
+                    iq * work.n_heads * work.head_dim + h * work.head_dim;
+                output[dst_offset..dst_offset + work.head_dim].copy_from_slice(
+                    &out_head[src_offset..src_offset + work.head_dim],
+                );
+            }
+        }
+    }
+
+    unsafe {
+        parallel_stealing_raw(
+            n_heads,
+            8,
+            work_fn,
+            &work as *const _ as *const u8,
+        );
+    }
+}
+
+/// Core tiled flash attention with F16 KV cache
+/// Converts F16→F32 in small batches during vec_dot (no global conversion)
+#[cfg(target_arch = "aarch64")]
+fn flash_attn_causal_tiled_direct_f16(
+    q_batch: &[f32], // [n_q, n_heads, head_dim]
+    n_heads: usize,
+    head_idx: usize,
+    head_dim: usize,
+    k_cache: &[half::f16], // [n_kv, head_dim]
+    v_cache: &[half::f16], // [n_kv, head_dim]
+    output: &mut [f32],    // [n_q, head_dim]
+    n_q: usize,
+    kv_offset: usize,
+    scale: f32,
+) {
+    use std::arch::aarch64::*;
+
+    unsafe {
+        let np = head_dim & !15;
+
+        // Process Q in tiles
+        for iq_start in (0..n_q).step_by(Q_TILE_SZ_F16) {
+            let iq_end = (iq_start + Q_TILE_SZ_F16).min(n_q);
+            let tile_q = iq_end - iq_start;
+
+            // Per-Q accumulators (stack allocated)
+            let mut M: [f32; Q_TILE_SZ_F16] =
+                [f32::NEG_INFINITY; Q_TILE_SZ_F16];
+            let mut S: [f32; Q_TILE_SZ_F16] = [0.0; Q_TILE_SZ_F16];
+
+            // VKQ accumulator - fixed-size stack array for head_dim <= 128
+            let mut VKQ: [[f32; 128]; Q_TILE_SZ_F16] =
+                [[0.0; 128]; Q_TILE_SZ_F16];
+
+            // Maximum KV length for this tile
+            let max_kv_for_tile = kv_offset + iq_end;
+
+            // Process KV in tiles
+            for ikv_start in
+                (kv_offset..max_kv_for_tile).step_by(KV_TILE_SZ_F16)
+            {
+                let ikv_end = (ikv_start + KV_TILE_SZ_F16).min(max_kv_for_tile);
+
+                for iq in 0..tile_q {
+                    let q_idx = iq_start + iq;
+                    let q_kv_end = kv_offset + q_idx + 1;
+
+                    if ikv_start >= q_kv_end {
+                        continue;
+                    }
+
+                    let valid_kv_start = ikv_start;
+                    let valid_kv_end = ikv_end.min(q_kv_end);
+
+                    // Q pointer - interleaved format
+                    let q_ptr = q_batch
+                        .as_ptr()
+                        .add(q_idx * n_heads * head_dim + head_idx * head_dim);
+
+                    for ikv in valid_kv_start..valid_kv_end {
+                        let k_ptr = k_cache.as_ptr().add(ikv * head_dim);
+                        let v_ptr = v_cache.as_ptr().add(ikv * head_dim);
+
+                        // Fused F32·F16 dot product using fcvtl
+                        let mut sum0 = vdupq_n_f32(0.0);
+                        let mut sum1 = vdupq_n_f32(0.0);
+                        let mut sum2 = vdupq_n_f32(0.0);
+                        let mut sum3 = vdupq_n_f32(0.0);
+
+                        let mut d = 0;
+                        while d < np {
+                            // Load 4 F32 Q values
+                            let qv0 = vld1q_f32(q_ptr.add(d));
+                            let qv1 = vld1q_f32(q_ptr.add(d + 4));
+                            let qv2 = vld1q_f32(q_ptr.add(d + 8));
+                            let qv3 = vld1q_f32(q_ptr.add(d + 12));
+
+                            // Load 4 F16 K values and convert to F32 via fcvtl
+                            let kv0 = vld1q_f16_to_f32(k_ptr.add(d));
+                            let kv1 = vld1q_f16_to_f32(k_ptr.add(d + 4));
+                            let kv2 = vld1q_f16_to_f32(k_ptr.add(d + 8));
+                            let kv3 = vld1q_f16_to_f32(k_ptr.add(d + 12));
+
+                            sum0 = vmlaq_f32(sum0, qv0, kv0);
+                            sum1 = vmlaq_f32(sum1, qv1, kv1);
+                            sum2 = vmlaq_f32(sum2, qv2, kv2);
+                            sum3 = vmlaq_f32(sum3, qv3, kv3);
+                            d += 16;
+                        }
+
+                        // Reduce sums
+                        let sum = vaddq_f32(
+                            vaddq_f32(sum0, sum1),
+                            vaddq_f32(sum2, sum3),
+                        );
+                        let mut kq = vaddvq_f32(sum);
+
+                        // Tail handling
+                        while d < head_dim {
+                            let q_val = *q_ptr.add(d);
+                            let k_val = (*k_ptr.add(d)).to_f32();
+                            kq += q_val * k_val;
+                            d += 1;
+                        }
+
+                        kq *= scale;
+
+                        // Online softmax update
+                        let m_old = M[iq];
+                        if kq > m_old {
+                            M[iq] = kq;
+                            let m_scale = (m_old - kq).exp();
+                            S[iq] = S[iq] * m_scale + 1.0;
+
+                            // Scale existing VKQ
+                            for j in 0..head_dim {
+                                VKQ[iq][j] *= m_scale;
+                            }
+                        } else {
+                            let k_vs = (kq - M[iq]).exp();
+                            S[iq] += k_vs;
+
+                            // Accumulate V * k_vs with fused F16→F32
+                            let k_vs_vec = vdupq_n_f32(k_vs);
+                            let mut j = 0;
+                            while j < np {
+                                // Load F16 V and convert to F32
+                                let vv0 = vld1q_f16_to_f32(v_ptr.add(j));
+                                let out0 = vld1q_f32(VKQ[iq].as_ptr().add(j));
+                                vst1q_f32(
+                                    VKQ[iq].as_mut_ptr().add(j),
+                                    vmlaq_f32(out0, vv0, k_vs_vec),
+                                );
+
+                                let vv1 = vld1q_f16_to_f32(v_ptr.add(j + 4));
+                                let out1 =
+                                    vld1q_f32(VKQ[iq].as_ptr().add(j + 4));
+                                vst1q_f32(
+                                    VKQ[iq].as_mut_ptr().add(j + 4),
+                                    vmlaq_f32(out1, vv1, k_vs_vec),
+                                );
+
+                                let vv2 = vld1q_f16_to_f32(v_ptr.add(j + 8));
+                                let out2 =
+                                    vld1q_f32(VKQ[iq].as_ptr().add(j + 8));
+                                vst1q_f32(
+                                    VKQ[iq].as_mut_ptr().add(j + 8),
+                                    vmlaq_f32(out2, vv2, k_vs_vec),
+                                );
+
+                                let vv3 = vld1q_f16_to_f32(v_ptr.add(j + 12));
+                                let out3 =
+                                    vld1q_f32(VKQ[iq].as_ptr().add(j + 12));
+                                vst1q_f32(
+                                    VKQ[iq].as_mut_ptr().add(j + 12),
+                                    vmlaq_f32(out3, vv3, k_vs_vec),
+                                );
+                                j += 16;
+                            }
+                            // Tail
+                            while j < head_dim {
+                                let v_val = (*v_ptr.add(j)).to_f32();
+                                VKQ[iq][j] += v_val * k_vs;
+                                j += 1;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Normalize and write output
+            for iq in 0..tile_q {
+                let inv_s = 1.0 / S[iq];
+                let q_idx = iq_start + iq;
+                let out_offset = q_idx * head_dim;
+
+                let mut j = 0;
+                while j + 4 <= head_dim {
+                    let val = vld1q_f32(VKQ[iq].as_ptr().add(j));
+                    vst1q_f32(
+                        output.as_mut_ptr().add(out_offset + j),
+                        vmulq_n_f32(val, inv_s),
+                    );
+                    j += 4;
+                }
+                while j < head_dim {
+                    output[out_offset + j] = VKQ[iq][j] * inv_s;
+                    j += 1;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+pub fn flash_attn_multihead_causal_tiled_f16(
+    q_batch: &[f32],
+    k_cache: &[half::f16],
+    v_cache: &[half::f16],
+    output: &mut [f32],
+    n_q: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    kv_offset: usize,
+    scale: f32,
+) {
+    // Fallback: convert F16 to F32 and use F32 version
+    let kv_len = kv_offset + n_q;
+    let k_f32: Vec<f32> = k_cache.iter().map(|&f| f.to_f32()).collect();
+    let v_f32: Vec<f32> = v_cache.iter().map(|&f| f.to_f32()).collect();
+    flash_attn_multihead_causal_tiled(
+        q_batch, &k_f32, &v_f32, output, n_q, n_heads, n_kv_heads, head_dim,
+        kv_offset, scale,
+    );
 }
