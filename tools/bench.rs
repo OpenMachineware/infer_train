@@ -17,7 +17,7 @@
 
 use clap::Parser;
 use infer_train::inference::{ForwardExecutor, SimpleModel};
-use infer_train::model::GgufFile;
+use infer_train::model::GGUFFile;
 use infer_train::tokenizer::create_tokenizer;
 use infer_train::types::KvCacheType;
 use std::time::Instant;
@@ -86,7 +86,7 @@ fn main() {
         });
 
     // Load model once
-    let gguf = GgufFile::load(&args.model).expect("Failed to load GGUF");
+    let gguf = GGUFFile::load(&args.model).expect("Failed to load GGUF");
     let meta =
         gguf.tokenizer_metadata().expect("Failed to get tokenizer metadata");
     let tokenizer = create_tokenizer(meta).expect("Failed to create tokenizer");
@@ -98,7 +98,7 @@ fn main() {
         .kv
         .get("general.name")
         .and_then(|v| match v {
-            infer_train::model::GgufValue::String(s) => Some(s.clone()),
+            infer_train::model::GGUFValue::String(s) => Some(s.clone()),
             _ => None,
         })
         .unwrap_or_else(|| "unknown".to_string());
@@ -106,7 +106,7 @@ fn main() {
     let model_size_mb = gguf
         .tensors
         .iter()
-        .map(|t| GgufFile::tensor_size(t) as f64 / (1024.0 * 1024.0))
+        .map(|t| GGUFFile::tensor_size(t) as f64 / (1024.0 * 1024.0))
         .sum::<f64>();
 
     // Estimate parameter count from tensor byte sizes

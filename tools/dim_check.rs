@@ -1,8 +1,8 @@
-use infer_train::model::GgufFile;
+use infer_train::model::GGUFFile;
 
 fn main() {
     let path = std::env::args().nth(1).expect("Model path");
-    let gguf = GgufFile::load(&path).expect("Failed to load");
+    let gguf = GGUFFile::load(&path).expect("Failed to load");
 
     // Check config
     if let Some(hs) = gguf.kv.get("qwen3.embedding_length") {

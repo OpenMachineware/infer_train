@@ -1,4 +1,4 @@
-use infer_train::model::GgufFile;
+use infer_train::model::GGUFFile;
 use infer_train::types::*;
 
 fn main() {
@@ -6,7 +6,7 @@ fn main() {
         .nth(1)
         .unwrap_or_else(|| "Qwen3-0.6B-UD-Q4_K_XL.gguf".to_string());
 
-    let gguf = GgufFile::load(&path).unwrap();
+    let gguf = GGUFFile::load(&path).unwrap();
 
     println!("=== Key Weight Tensors ===");
     for tensor in &gguf.tensors {

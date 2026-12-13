@@ -1,13 +1,13 @@
 // Simple end-to-end test comparing embedding layer output
 
-use infer_train::model::GgufFile;
+use infer_train::model::GGUFFile;
 use infer_train::backend::arm::vec_dot::vec_dot_q6_k_q8_k;
 use infer_train::backend::arm::quant::quantize_q8_k;
 use infer_train::types::{BlockQ6_K, BlockQ8_K};
 
 fn main() {
     let model_path = "/Users/jia/Desktop/infer_train/Qwen3-0.6B-UD-Q4_K_XL.gguf";
-    let gguf = GgufFile::load(model_path).expect("Failed to load GGUF");
+    let gguf = GGUFFile::load(model_path).expect("Failed to load GGUF");
 
     // Find token_embd.weight
     let embd_tensor = gguf.tensors.iter().find(|t| t.name == "token_embd.weight").expect("No token_embd");

@@ -10,7 +10,7 @@
 
 use clap::Parser;
 use infer_train::inference::{ForwardExecutor, SimpleModel, TimingStats};
-use infer_train::model::GgufFile;
+use infer_train::model::GGUFFile;
 use infer_train::tokenizer::create_tokenizer;
 use std::time::Instant;
 
@@ -49,7 +49,7 @@ fn main() {
     println!();
 
     // Load model
-    let gguf = GgufFile::load(&cli.model).expect("Failed to load model");
+    let gguf = GGUFFile::load(&cli.model).expect("Failed to load model");
     let tokenizer = create_tokenizer(
         gguf.tokenizer_metadata().expect("Failed to get metadata"),
     )

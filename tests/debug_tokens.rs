@@ -1,12 +1,12 @@
 use infer_train::inference::ForwardExecutor;
 use infer_train::inference::SimpleModel;
-use infer_train::model::GgufFile;
+use infer_train::model::GGUFFile;
 use infer_train::tokenizer::create_tokenizer;
 
 fn main() {
     let model_path =
         "/Users/jia/Desktop/infer_train/Qwen3-0.6B-UD-Q4_K_XL.gguf";
-    let gguf = GgufFile::load(model_path).expect("Failed to load GGUF");
+    let gguf = GGUFFile::load(model_path).expect("Failed to load GGUF");
 
     let meta =
         gguf.tokenizer_metadata().expect("Failed to get tokenizer metadata");

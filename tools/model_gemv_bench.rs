@@ -7,7 +7,7 @@ use infer_train::backend::arm::gemv::gemv_q5_k_transposed;
 #[cfg(target_arch = "aarch64")]
 use infer_train::inference::SimpleModel;
 #[cfg(target_arch = "aarch64")]
-use infer_train::model::GgufFile;
+use infer_train::model::GGUFFile;
 #[cfg(target_arch = "aarch64")]
 use infer_train::tokenizer::create_tokenizer;
 #[cfg(target_arch = "aarch64")]
@@ -27,7 +27,7 @@ struct Args {
 fn main() {
     let args = Args::parse();
 
-    let gguf = GgufFile::load(&args.model).expect("Failed to load GGUF");
+    let gguf = GGUFFile::load(&args.model).expect("Failed to load GGUF");
     let meta =
         gguf.tokenizer_metadata().expect("Failed to get tokenizer metadata");
     let tokenizer = create_tokenizer(meta).expect("Failed to create tokenizer");

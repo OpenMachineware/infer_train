@@ -1,4 +1,4 @@
-use infer_train::model::GgufFile;
+use infer_train::model::GGUFFile;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -7,7 +7,7 @@ fn main() {
         std::process::exit(1);
     }
 
-    let gguf = GgufFile::load(&args[1]).expect("Failed to load GGUF");
+    let gguf = GGUFFile::load(&args[1]).expect("Failed to load GGUF");
 
     // Find layer 0 weights
     for t in &gguf.tensors {

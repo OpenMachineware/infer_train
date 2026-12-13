@@ -1,11 +1,11 @@
 // Debug Q6_K scales in actual model
-use infer_train::model::GgufFile;
+use infer_train::model::GGUFFile;
 use infer_train::types::{BlockQ6_K, QuantType};
 
 fn main() {
     let model_path =
         "/Users/jia/Desktop/infer_train/Qwen3-0.6B-UD-Q4_K_XL.gguf";
-    let gguf = GgufFile::load(model_path).expect("Failed to load GGUF");
+    let gguf = GGUFFile::load(model_path).expect("Failed to load GGUF");
 
     // Check V weight which is Q6_K
     let tensor = gguf

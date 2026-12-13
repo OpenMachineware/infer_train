@@ -8,7 +8,7 @@
 
 use clap::Parser;
 use infer_train::inference::SimpleModel;
-use infer_train::model::GgufFile;
+use infer_train::model::GGUFFile;
 use infer_train::tokenizer::create_tokenizer;
 use infer_train::types::{BlockQ8_0, BlockQ8_K};
 use std::time::Instant;
@@ -38,7 +38,7 @@ fn main() {
     let args = Args::parse();
 
     // Load model
-    let gguf = GgufFile::load(&args.model).expect("Failed to load GGUF");
+    let gguf = GGUFFile::load(&args.model).expect("Failed to load GGUF");
     let meta =
         gguf.tokenizer_metadata().expect("Failed to get tokenizer metadata");
     let tokenizer = create_tokenizer(meta).expect("Failed to create tokenizer");

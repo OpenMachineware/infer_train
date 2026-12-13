@@ -4,7 +4,7 @@
 // DAG builder from GGUF model
 
 use crate::dag::{ComputeGraph, Op};
-use crate::model::GgufFile;
+use crate::model::GGUFFile;
 use crate::types::QuantType;
 
 // Build compute graph from GGUF model
@@ -18,7 +18,7 @@ impl DagBuilder {
     }
 
     // Build graph by parsing GGUF tensor names
-    pub fn build_from_gguf(gguf: &GgufFile) -> Result<ComputeGraph, String> {
+    pub fn build_from_gguf(gguf: &GGUFFile) -> Result<ComputeGraph, String> {
         let mut builder = Self::new();
 
         // Extract model config
@@ -42,7 +42,7 @@ impl DagBuilder {
         Ok(builder.graph)
     }
 
-    fn load_weights(&mut self, gguf: &GgufFile, _config: &ModelConfig) {
+    fn load_weights(&mut self, gguf: &GGUFFile, _config: &ModelConfig) {
         for tensor in &gguf.tensors {
             // Determine tensor role by name
             let dims: Vec<u64> =
@@ -108,7 +108,7 @@ struct ModelConfig {
 }
 
 impl ModelConfig {
-    fn from_gguf(gguf: &GgufFile) -> Self {
+    fn from_gguf(gguf: &GGUFFile) -> Self {
         Self {
             n_layers: gguf.get_meta::<i64>("llama.block_count").unwrap_or(32)
                 as usize,

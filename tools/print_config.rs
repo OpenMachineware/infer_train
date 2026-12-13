@@ -1,13 +1,13 @@
 // Print model configuration
 use infer_train::inference::SimpleModel;
-use infer_train::model::GgufFile;
+use infer_train::model::GGUFFile;
 use infer_train::tokenizer::create_tokenizer;
 
 fn main() {
     let model_path =
         std::env::args().nth(1).expect("Usage: print_config <model.gguf>");
 
-    let gguf = GgufFile::load(&model_path).expect("Failed to load GGUF");
+    let gguf = GGUFFile::load(&model_path).expect("Failed to load GGUF");
     let meta =
         gguf.tokenizer_metadata().expect("Failed to get tokenizer metadata");
     let tokenizer = create_tokenizer(meta).expect("Failed to create tokenizer");

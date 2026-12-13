@@ -531,9 +531,6 @@ name = "gemm_perf_compare"
 path = "tools/gemm_perf_compare.rs"
 
 [[bin]]
-name = "gemm_layer_timing"
-path = "tools/gemm_layer_timing.rs"
-[[bin]]
 name = "gemm_overhead_test"
 path = "tools/gemm_overhead_test.rs"
 [[bin]]

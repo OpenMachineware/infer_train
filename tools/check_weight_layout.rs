@@ -1,9 +1,9 @@
 // Check weight layout by reading actual memory
-use infer_train::model::GgufFile;
+use infer_train::model::GGUFFile;
 
 fn main() {
     let model_path = std::env::args().nth(1).unwrap_or("Qwen3-0.6B-UD-Q4_K_XL.gguf".to_string());
-    let gguf = GgufFile::load(&model_path).expect("Failed to load model");
+    let gguf = GGUFFile::load(&model_path).expect("Failed to load model");
 
     // Find attn_q weight
     let tensor = gguf.tensors.iter()

@@ -54,10 +54,10 @@ fn main() {
     // Load model
     use infer_train::inference::ForwardExecutor;
     use infer_train::inference::SimpleModel;
-    use infer_train::model::GgufFile;
+    use infer_train::model::GGUFFile;
     use infer_train::tokenizer::create_tokenizer;
 
-    let gguf = GgufFile::load(&cli.model).expect("Failed to load model");
+    let gguf = GGUFFile::load(&cli.model).expect("Failed to load model");
     println!("Quantization types in model:");
 
     // Count quant types

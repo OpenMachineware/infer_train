@@ -5,7 +5,7 @@ use std::time::Instant;
 #[cfg(target_arch = "aarch64")]
 use infer_train::inference::{ForwardExecutor, SimpleModel};
 #[cfg(target_arch = "aarch64")]
-use infer_train::model::GgufFile;
+use infer_train::model::GGUFFile;
 #[cfg(target_arch = "aarch64")]
 use infer_train::tokenizer::create_tokenizer;
 
@@ -37,7 +37,7 @@ fn main() {
         println!("=== Testing with {} threads ===", n_threads);
 
         // Reload model for each test to ensure clean state
-        let gguf = GgufFile::load(&args.model).expect("Failed to load GGUF");
+        let gguf = GGUFFile::load(&args.model).expect("Failed to load GGUF");
         let meta = gguf
             .tokenizer_metadata()
             .expect("Failed to get tokenizer metadata");

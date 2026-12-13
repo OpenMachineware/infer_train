@@ -2,7 +2,7 @@
 // Run: cargo test compare_embedding -- --nocapture
 
 use infer_train::backend::arm::dequant::dequant_q6_k;
-use infer_train::model::GgufFile;
+use infer_train::model::GGUFFile;
 use infer_train::types::{BlockQ6_K, QK_K};
 
 #[test]
@@ -12,7 +12,7 @@ fn compare_embedding() {
     let token_id: usize = 9707;
 
     // Load GGUF
-    let gguf = GgufFile::load(model_path).expect("Failed to load GGUF");
+    let gguf = GGUFFile::load(model_path).expect("Failed to load GGUF");
 
     // Find embedding tensor
     let emb_tensor = gguf

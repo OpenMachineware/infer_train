@@ -12,7 +12,7 @@
 //   tokenize_compare -m model.gguf compare
 
 use clap::{Parser, Subcommand};
-use infer_train::model::GgufFile;
+use infer_train::model::GGUFFile;
 use infer_train::tokenizer::{ChatMessage, ChatTemplate, create_tokenizer};
 
 #[derive(Parser)]
@@ -82,7 +82,7 @@ enum TokenizeMode {
 fn main() {
     let cli = Cli::parse();
 
-    let gguf = GgufFile::load(&cli.model).expect("Failed to load model");
+    let gguf = GGUFFile::load(&cli.model).expect("Failed to load model");
     let meta =
         gguf.tokenizer_metadata().expect("Failed to get tokenizer metadata");
     let tokenizer =
@@ -108,7 +108,7 @@ fn main() {
     }
 }
 
-fn show_info(gguf: &GgufFile, meta: &infer_train::model::TokenizerMetadata) {
+fn show_info(gguf: &GGUFFile, meta: &infer_train::model::TokenizerMetadata) {
     println!("=== Tokenizer Info ===");
     println!("Tokenizer type: {:?}", meta.tokenizer_type);
     println!("Vocab size: {}", meta.tokens.len());
@@ -134,7 +134,7 @@ fn show_info(gguf: &GgufFile, meta: &infer_train::model::TokenizerMetadata) {
     // Show chat template
     let chat_template = gguf.kv.iter().find_map(|(key, value)| {
         if key.to_lowercase().contains("chat_template") {
-            if let infer_train::model::GgufValue::String(s) = value {
+            if let infer_train::model::GGUFValue::String(s) = value {
                 return Some(s.clone());
             }
         }
@@ -224,7 +224,7 @@ fn roundtrip_test(
 }
 
 fn apply_chat_template(
-    gguf: &GgufFile,
+    gguf: &GGUFFile,
     tokenizer: &dyn infer_train::tokenizer::Tokenizer,
     system: &str,
     user: &str,
@@ -232,7 +232,7 @@ fn apply_chat_template(
 ) {
     let chat_template_str = gguf.kv.iter().find_map(|(key, value)| {
         if key.to_lowercase().contains("chat_template") {
-            if let infer_train::model::GgufValue::String(s) = value {
+            if let infer_train::model::GGUFValue::String(s) = value {
                 return Some(s.clone());
             }
         }
@@ -272,7 +272,7 @@ fn apply_chat_template(
 }
 
 fn run_comparison_tests(
-    gguf: &GgufFile,
+    gguf: &GGUFFile,
     tokenizer: &dyn infer_train::tokenizer::Tokenizer,
 ) {
     println!("=== Tokenization Comparison Tests ===\n");
@@ -326,7 +326,7 @@ fn run_comparison_tests(
     println!("\n=== Test 4: Chat Template ===");
     let chat_template_str = gguf.kv.iter().find_map(|(key, value)| {
         if key.to_lowercase().contains("chat_template") {
-            if let infer_train::model::GgufValue::String(s) = value {
+            if let infer_train::model::GGUFValue::String(s) = value {
                 return Some(s.clone());
             }
         }

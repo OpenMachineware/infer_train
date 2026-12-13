@@ -1,11 +1,11 @@
 // Check scales for all first layer weights
-use infer_train::model::GgufFile;
+use infer_train::model::GGUFFile;
 use infer_train::types::{BlockQ5_K, BlockQ6_K};
 
 fn main() {
     let model_path =
         "/Users/jia/Desktop/infer_train/Qwen3-0.6B-UD-Q4_K_XL.gguf";
-    let gguf = GgufFile::load(model_path).expect("Failed to load GGUF");
+    let gguf = GGUFFile::load(model_path).expect("Failed to load GGUF");
 
     let tensors = [
         ("blk.0.attn_q.weight", "Q5_K"),

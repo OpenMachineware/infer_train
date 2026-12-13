@@ -1,4 +1,4 @@
-//! 逐层 GEMM 性能测量
+//! Layer-by-layer GEMM performance measurement
 use std::time::Instant;
 
 fn main() {
@@ -9,9 +9,9 @@ fn main() {
     }
     let model_path = &args[1];
 
-    // 加载模型
-    let gguf = infer_train::gguf::GgufFile::load(model_path).unwrap();
-    let mut model = infer_train::model::SimpleModel::load(
+    // Load model
+    let _gguf = infer_train::model::GGUFFile::load(model_path).unwrap();
+    let mut model = infer_train::inference::SimpleModel::load(
         model_path,
         infer_train::tokenizer::Tokenizer::new(),
     )
@@ -29,19 +29,19 @@ fn main() {
         hidden_size, intermediate_size, n_tokens
     );
 
-    // 创建执行器
+    // Create executor
     let executor =
-        infer_train::inference::forward::ForwardExecutor::new(model.clone());
+        infer_train::inference::ForwardExecutor::new(model.clone());
 
-    // 创建测试输入
+    // Create test input
     let input_len = n_tokens * hidden_size;
     let input: Vec<f32> =
         (0..input_len).map(|i| (i as f32 * 0.001) % 1.0).collect();
 
-    // 量化输入
+    // Quantize input
     let mut quant_buf =
-        infer_train::inference::forward::QuantBufferBatch::new();
-    infer_train::inference::forward::quantize_input_batch(
+        infer_train::inference::QuantizedInputBatch::new();
+    infer_train::inference::quantize_input_batch(
         &input,
         hidden_size,
         n_tokens,
@@ -52,7 +52,7 @@ fn main() {
 
     let quant_format = quant_buf.active;
 
-    // 输出缓冲区
+    // Output buffers
     let mut gate_out = vec![0.0f32; n_tokens * intermediate_size];
     let mut up_out = vec![0.0f32; n_tokens * intermediate_size];
     let mut down_out = vec![0.0f32; n_tokens * hidden_size];
@@ -64,7 +64,7 @@ fn main() {
         n_tokens, hidden_size, n_tokens, intermediate_size
     );
 
-    // 预热
+    // Warmup
     for _ in 0..3 {
         let _ = executor.linear_gemm_batch_graph(
             quant_format,
@@ -75,7 +75,7 @@ fn main() {
         );
     }
 
-    // 测量
+    // Measure
     let iterations = 20;
     let mut times = Vec::new();
     for _ in 0..iterations {
@@ -107,20 +107,20 @@ fn main() {
         median_time * 28.0 / 1000.0
     );
 
-    // Down GEMM (需要不同的输入尺寸)
+    // Down GEMM
     println!("\n--- Down GEMM ---");
     println!(
         "Input: {} x {} -> Output: {} x {}",
         n_tokens, intermediate_size, n_tokens, hidden_size
     );
 
-    // 量化 down 输入
+    // Quantize down input
     let down_input: Vec<f32> = (0..n_tokens * intermediate_size)
         .map(|i| (i as f32 * 0.001) % 1.0)
         .collect();
     let mut down_quant_buf =
-        infer_train::inference::forward::QuantBufferBatch::new();
-    infer_train::inference::forward::quantize_input_batch(
+        infer_train::inference::QuantizedInputBatch::new();
+    infer_train::inference::quantize_input_batch(
         &down_input,
         intermediate_size,
         n_tokens,
@@ -131,7 +131,7 @@ fn main() {
 
     let down_quant_format = down_quant_buf.active;
 
-    // 预热
+    // Warmup
     for _ in 0..3 {
         let _ = executor.linear_gemm_batch_graph(
             down_quant_format,
@@ -142,7 +142,7 @@ fn main() {
         );
     }
 
-    // 测量
+    // Measure
     let mut down_times = Vec::new();
     for _ in 0..iterations {
         let start = Instant::now();

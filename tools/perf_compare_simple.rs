@@ -7,7 +7,7 @@ fn main() {
     let model_path = "Qwen3-0.6B-UD-Q4_K_XL.gguf";
 
     // Load model once
-    let gguf = infer_train::model::GgufFile::load(model_path)
+    let gguf = infer_train::model::GGUFFile::load(model_path)
         .expect("Failed to load GGUF");
     let meta =
         gguf.tokenizer_metadata().expect("Failed to get tokenizer metadata");
@@ -34,7 +34,7 @@ fn main() {
     let mut prefill_times = Vec::new();
     for _ in 0..5 {
         // Reset executor
-        let gguf = infer_train::model::GgufFile::load(model_path)
+        let gguf = infer_train::model::GGUFFile::load(model_path)
             .expect("Failed to load GGUF");
         let meta = gguf
             .tokenizer_metadata()
@@ -66,7 +66,7 @@ fn main() {
     // Measure decode
     let mut decode_times = Vec::new();
     for _ in 0..5 {
-        let gguf = infer_train::model::GgufFile::load(model_path)
+        let gguf = infer_train::model::GGUFFile::load(model_path)
             .expect("Failed to load GGUF");
         let meta = gguf
             .tokenizer_metadata()

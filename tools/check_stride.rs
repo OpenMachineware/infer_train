@@ -1,9 +1,9 @@
-use infer_train::model::GgufFile;
+use infer_train::model::GGUFFile;
 use infer_train::inference::SimpleModel;
 use infer_train::tokenizer::create_tokenizer;
 
 fn main() {
-    let gguf = GgufFile::load("DeepSeek-R1-Distill-Qwen-1.5B-Q5_K_M.gguf").expect("Failed to load");
+    let gguf = GGUFFile::load("DeepSeek-R1-Distill-Qwen-1.5B-Q5_K_M.gguf").expect("Failed to load");
     let meta = gguf.tokenizer_metadata().expect("Failed to get meta");
     let tokenizer = create_tokenizer(meta).expect("Failed to create tokenizer");
     let model = SimpleModel::load("DeepSeek-R1-Distill-Qwen-1.5B-Q5_K_M.gguf", tokenizer).expect("Failed to load model");

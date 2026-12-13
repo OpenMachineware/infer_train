@@ -30,7 +30,7 @@ const GGUF_DEFAULT_ALIGNMENT: u64 = 32;
 // GGUF value types
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(i32)]
-pub enum GgufType {
+pub enum GGUFType {
     Uint8 = 0,
     Int8 = 1,
     Uint16 = 2,
@@ -48,7 +48,7 @@ pub enum GgufType {
 
 // GGUF value
 #[derive(Debug, Clone)]
-pub enum GgufValue {
+pub enum GGUFValue {
     Uint8(u8),
     Int8(i8),
     Uint16(u16),
@@ -58,19 +58,19 @@ pub enum GgufValue {
     Float32(f32),
     Bool(bool),
     String(String),
-    Array(GgufArrayType, Vec<GgufValue>),
+    Array(GGUFArrayType, Vec<GGUFValue>),
     Uint64(u64),
     Int64(i64),
     Float64(f64),
 }
 
-// Array element type (for GgufValue::Array)
+// Array element type (for GGUFValue::Array)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct GgufArrayType(pub GgufType);
+pub struct GGUFArrayType(pub GGUFType);
 
 // Tensor metadata
 #[derive(Debug, Clone)]
-pub struct GgufTensorInfo {
+pub struct GGUFTensorInfo {
     pub name: String,
     pub dims: Vec<u64>,
     pub quant_type: QuantType,
@@ -83,11 +83,11 @@ pub struct GgufTensorInfo {
 
 // Parsed GGUF file
 #[derive(Debug)]
-pub struct GgufFile {
+pub struct GGUFFile {
     pub version: u32,
     pub alignment: u64,
-    pub kv: HashMap<String, GgufValue>,
-    pub tensors: Vec<GgufTensorInfo>,
+    pub kv: HashMap<String, GGUFValue>,
+    pub tensors: Vec<GGUFTensorInfo>,
     pub data_offset: u64,
     /// Memory-mapped tensor data (avoids copying entire model into heap)
     /// File is kept open to maintain the mmap
@@ -99,7 +99,7 @@ pub struct GgufFile {
     _file: Option<File>,
 }
 
-impl GgufFile {
+impl GGUFFile {
     /// Parse a GGUF file from path
     pub fn load(path: impl AsRef<Path>) -> Result<Self, String> {
         let path = path.as_ref();
@@ -117,7 +117,7 @@ impl GgufFile {
             let mmap = unsafe { Mmap::map(&file) }
                 .map_err(|e| format!("Failed to mmap file: {}", e))?;
 
-            Ok(GgufFile {
+            Ok(GGUFFile {
                 version,
                 alignment,
                 kv,
@@ -139,7 +139,7 @@ impl GgufFile {
     fn parse_header<R: Read + Seek>(
         reader: &mut R,
     ) -> Result<
-        (u32, u64, HashMap<String, GgufValue>, Vec<GgufTensorInfo>, u64),
+        (u32, u64, HashMap<String, GGUFValue>, Vec<GGUFTensorInfo>, u64),
         String,
     > {
         // 1. Magic
@@ -170,10 +170,10 @@ impl GgufFile {
 
         // Get alignment from metadata
         let alignment = match kv.get("general.alignment") {
-            Some(GgufValue::Uint32(v)) => *v as u64,
-            Some(GgufValue::Int32(v)) => *v as u64,
-            Some(GgufValue::Uint64(v)) => *v,
-            Some(GgufValue::Int64(v)) => *v as u64,
+            Some(GGUFValue::Uint32(v)) => *v as u64,
+            Some(GGUFValue::Int32(v)) => *v as u64,
+            Some(GGUFValue::Uint64(v)) => *v,
+            Some(GGUFValue::Int64(v)) => *v as u64,
             _ => GGUF_DEFAULT_ALIGNMENT,
         };
 
@@ -210,7 +210,7 @@ impl GgufFile {
                 }
             }
 
-            tensors.push(GgufTensorInfo {
+            tensors.push(GGUFTensorInfo {
                 name,
                 dims,
                 quant_type,
@@ -259,10 +259,10 @@ impl GgufFile {
 
         // Get alignment from metadata
         let alignment = match kv.get("general.alignment") {
-            Some(GgufValue::Uint32(v)) => *v as u64,
-            Some(GgufValue::Int32(v)) => *v as u64,
-            Some(GgufValue::Uint64(v)) => *v,
-            Some(GgufValue::Int64(v)) => *v as u64,
+            Some(GGUFValue::Uint32(v)) => *v as u64,
+            Some(GGUFValue::Int32(v)) => *v as u64,
+            Some(GGUFValue::Uint64(v)) => *v,
+            Some(GGUFValue::Int64(v)) => *v as u64,
             _ => GGUF_DEFAULT_ALIGNMENT,
         };
 
@@ -304,7 +304,7 @@ impl GgufFile {
                 }
             }
 
-            tensors.push(GgufTensorInfo {
+            tensors.push(GGUFTensorInfo {
                 name,
                 dims,
                 quant_type,
@@ -337,7 +337,7 @@ impl GgufFile {
             .read_exact(&mut data)
             .map_err(|e| format!("Read tensor data error: {}", e))?;
 
-        Ok(GgufFile {
+        Ok(GGUFFile {
             version,
             alignment,
             kv,
@@ -350,7 +350,7 @@ impl GgufFile {
     }
 
     /// Get a metadata value by key
-    pub fn get_meta<T: FromGgufValue>(&self, key: &str) -> Option<T> {
+    pub fn get_meta<T: FromGGUFValue>(&self, key: &str) -> Option<T> {
         self.kv.get(key).and_then(|v| T::from_gguf(v))
     }
 
@@ -400,7 +400,7 @@ impl GgufFile {
     }
 
     /// Calculate tensor size in bytes
-    pub fn tensor_size(tensor: &GgufTensorInfo) -> usize {
+    pub fn tensor_size(tensor: &GGUFTensorInfo) -> usize {
         use crate::types::{QK_K, QK4_0, QK8_0};
 
         let n_elements: u64 = tensor.dims.iter().product();
@@ -509,189 +509,189 @@ fn read_string<R: Read>(reader: &mut R) -> Result<String, String> {
     String::from_utf8(buf).map_err(|e| format!("Invalid UTF-8 string: {}", e))
 }
 
-fn read_value<R: Read>(reader: &mut R) -> Result<GgufValue, String> {
+fn read_value<R: Read>(reader: &mut R) -> Result<GGUFValue, String> {
     let type_id = read_i32(reader)?;
-    let gguf_type = GgufType::try_from(type_id)?;
+    let gguf_type = GGUFType::try_from(type_id)?;
     match gguf_type {
-        GgufType::Uint8 => {
+        GGUFType::Uint8 => {
             let mut buf = [0u8; 1];
             reader
                 .read_exact(&mut buf)
                 .map_err(|e| format!("Read error: {}", e))?;
-            Ok(GgufValue::Uint8(buf[0]))
+            Ok(GGUFValue::Uint8(buf[0]))
         }
-        GgufType::Int8 => {
+        GGUFType::Int8 => {
             let mut buf = [0u8; 1];
             reader
                 .read_exact(&mut buf)
                 .map_err(|e| format!("Read error: {}", e))?;
-            Ok(GgufValue::Int8(buf[0] as i8))
+            Ok(GGUFValue::Int8(buf[0] as i8))
         }
-        GgufType::Uint16 => {
+        GGUFType::Uint16 => {
             let mut buf = [0u8; 2];
             reader
                 .read_exact(&mut buf)
                 .map_err(|e| format!("Read error: {}", e))?;
-            Ok(GgufValue::Uint16(u16::from_le_bytes(buf)))
+            Ok(GGUFValue::Uint16(u16::from_le_bytes(buf)))
         }
-        GgufType::Int16 => {
+        GGUFType::Int16 => {
             let mut buf = [0u8; 2];
             reader
                 .read_exact(&mut buf)
                 .map_err(|e| format!("Read error: {}", e))?;
-            Ok(GgufValue::Int16(i16::from_le_bytes(buf)))
+            Ok(GGUFValue::Int16(i16::from_le_bytes(buf)))
         }
-        GgufType::Uint32 => {
+        GGUFType::Uint32 => {
             let mut buf = [0u8; 4];
             reader
                 .read_exact(&mut buf)
                 .map_err(|e| format!("Read error: {}", e))?;
-            Ok(GgufValue::Uint32(u32::from_le_bytes(buf)))
+            Ok(GGUFValue::Uint32(u32::from_le_bytes(buf)))
         }
-        GgufType::Int32 => {
+        GGUFType::Int32 => {
             let mut buf = [0u8; 4];
             reader
                 .read_exact(&mut buf)
                 .map_err(|e| format!("Read error: {}", e))?;
-            Ok(GgufValue::Int32(i32::from_le_bytes(buf)))
+            Ok(GGUFValue::Int32(i32::from_le_bytes(buf)))
         }
-        GgufType::Float32 => {
+        GGUFType::Float32 => {
             let mut buf = [0u8; 4];
             reader
                 .read_exact(&mut buf)
                 .map_err(|e| format!("Read error: {}", e))?;
-            Ok(GgufValue::Float32(f32::from_le_bytes(buf)))
+            Ok(GGUFValue::Float32(f32::from_le_bytes(buf)))
         }
-        GgufType::Bool => {
+        GGUFType::Bool => {
             let mut buf = [0u8; 1];
             reader
                 .read_exact(&mut buf)
                 .map_err(|e| format!("Read error: {}", e))?;
-            Ok(GgufValue::Bool(buf[0] != 0))
+            Ok(GGUFValue::Bool(buf[0] != 0))
         }
-        GgufType::String => {
+        GGUFType::String => {
             let s = read_string(reader)?;
-            Ok(GgufValue::String(s))
+            Ok(GGUFValue::String(s))
         }
-        GgufType::Array => {
+        GGUFType::Array => {
             let elem_type_id = read_i32(reader)?;
-            let elem_type = GgufType::try_from(elem_type_id)?;
+            let elem_type = GGUFType::try_from(elem_type_id)?;
             let n = read_u64(reader)? as usize;
             let mut elements = Vec::with_capacity(n);
             for _ in 0..n {
                 elements.push(read_value_of_type(reader, elem_type)?);
             }
-            Ok(GgufValue::Array(GgufArrayType(elem_type), elements))
+            Ok(GGUFValue::Array(GGUFArrayType(elem_type), elements))
         }
-        GgufType::Uint64 => {
+        GGUFType::Uint64 => {
             let mut buf = [0u8; 8];
             reader
                 .read_exact(&mut buf)
                 .map_err(|e| format!("Read error: {}", e))?;
-            Ok(GgufValue::Uint64(u64::from_le_bytes(buf)))
+            Ok(GGUFValue::Uint64(u64::from_le_bytes(buf)))
         }
-        GgufType::Int64 => {
+        GGUFType::Int64 => {
             let mut buf = [0u8; 8];
             reader
                 .read_exact(&mut buf)
                 .map_err(|e| format!("Read error: {}", e))?;
-            Ok(GgufValue::Int64(i64::from_le_bytes(buf)))
+            Ok(GGUFValue::Int64(i64::from_le_bytes(buf)))
         }
-        GgufType::Float64 => {
+        GGUFType::Float64 => {
             let mut buf = [0u8; 8];
             reader
                 .read_exact(&mut buf)
                 .map_err(|e| format!("Read error: {}", e))?;
-            Ok(GgufValue::Float64(f64::from_le_bytes(buf)))
+            Ok(GGUFValue::Float64(f64::from_le_bytes(buf)))
         }
     }
 }
 
 fn read_value_of_type<R: Read>(
     reader: &mut R,
-    gguf_type: GgufType,
-) -> Result<GgufValue, String> {
+    gguf_type: GGUFType,
+) -> Result<GGUFValue, String> {
     match gguf_type {
-        GgufType::Uint8 => {
+        GGUFType::Uint8 => {
             let mut buf = [0u8; 1];
             reader
                 .read_exact(&mut buf)
                 .map_err(|e| format!("Read error: {}", e))?;
-            Ok(GgufValue::Uint8(buf[0]))
+            Ok(GGUFValue::Uint8(buf[0]))
         }
-        GgufType::Int8 => {
+        GGUFType::Int8 => {
             let mut buf = [0u8; 1];
             reader
                 .read_exact(&mut buf)
                 .map_err(|e| format!("Read error: {}", e))?;
-            Ok(GgufValue::Int8(buf[0] as i8))
+            Ok(GGUFValue::Int8(buf[0] as i8))
         }
-        GgufType::Uint16 => {
+        GGUFType::Uint16 => {
             let mut buf = [0u8; 2];
             reader
                 .read_exact(&mut buf)
                 .map_err(|e| format!("Read error: {}", e))?;
-            Ok(GgufValue::Uint16(u16::from_le_bytes(buf)))
+            Ok(GGUFValue::Uint16(u16::from_le_bytes(buf)))
         }
-        GgufType::Int16 => {
+        GGUFType::Int16 => {
             let mut buf = [0u8; 2];
             reader
                 .read_exact(&mut buf)
                 .map_err(|e| format!("Read error: {}", e))?;
-            Ok(GgufValue::Int16(i16::from_le_bytes(buf)))
+            Ok(GGUFValue::Int16(i16::from_le_bytes(buf)))
         }
-        GgufType::Uint32 => {
+        GGUFType::Uint32 => {
             let mut buf = [0u8; 4];
             reader
                 .read_exact(&mut buf)
                 .map_err(|e| format!("Read error: {}", e))?;
-            Ok(GgufValue::Uint32(u32::from_le_bytes(buf)))
+            Ok(GGUFValue::Uint32(u32::from_le_bytes(buf)))
         }
-        GgufType::Int32 => {
+        GGUFType::Int32 => {
             let mut buf = [0u8; 4];
             reader
                 .read_exact(&mut buf)
                 .map_err(|e| format!("Read error: {}", e))?;
-            Ok(GgufValue::Int32(i32::from_le_bytes(buf)))
+            Ok(GGUFValue::Int32(i32::from_le_bytes(buf)))
         }
-        GgufType::Float32 => {
+        GGUFType::Float32 => {
             let mut buf = [0u8; 4];
             reader
                 .read_exact(&mut buf)
                 .map_err(|e| format!("Read error: {}", e))?;
-            Ok(GgufValue::Float32(f32::from_le_bytes(buf)))
+            Ok(GGUFValue::Float32(f32::from_le_bytes(buf)))
         }
-        GgufType::Bool => {
+        GGUFType::Bool => {
             let mut buf = [0u8; 1];
             reader
                 .read_exact(&mut buf)
                 .map_err(|e| format!("Read error: {}", e))?;
-            Ok(GgufValue::Bool(buf[0] != 0))
+            Ok(GGUFValue::Bool(buf[0] != 0))
         }
-        GgufType::String => {
+        GGUFType::String => {
             let s = read_string(reader)?;
-            Ok(GgufValue::String(s))
+            Ok(GGUFValue::String(s))
         }
-        GgufType::Uint64 => {
+        GGUFType::Uint64 => {
             let mut buf = [0u8; 8];
             reader
                 .read_exact(&mut buf)
                 .map_err(|e| format!("Read error: {}", e))?;
-            Ok(GgufValue::Uint64(u64::from_le_bytes(buf)))
+            Ok(GGUFValue::Uint64(u64::from_le_bytes(buf)))
         }
-        GgufType::Int64 => {
+        GGUFType::Int64 => {
             let mut buf = [0u8; 8];
             reader
                 .read_exact(&mut buf)
                 .map_err(|e| format!("Read error: {}", e))?;
-            Ok(GgufValue::Int64(i64::from_le_bytes(buf)))
+            Ok(GGUFValue::Int64(i64::from_le_bytes(buf)))
         }
-        GgufType::Float64 => {
+        GGUFType::Float64 => {
             let mut buf = [0u8; 8];
             reader
                 .read_exact(&mut buf)
                 .map_err(|e| format!("Read error: {}", e))?;
-            Ok(GgufValue::Float64(f64::from_le_bytes(buf)))
+            Ok(GGUFValue::Float64(f64::from_le_bytes(buf)))
         }
         _ => Err(format!("Unsupported array element type: {:?}", gguf_type)),
     }
@@ -712,111 +712,111 @@ fn align_to(offset: u64, alignment: u64) -> u64 {
     ((offset + alignment - 1) / alignment) * alignment
 }
 
-impl TryFrom<i32> for GgufType {
+impl TryFrom<i32> for GGUFType {
     type Error = String;
 
     fn try_from(value: i32) -> Result<Self, Self::Error> {
         match value {
-            0 => Ok(GgufType::Uint8),
-            1 => Ok(GgufType::Int8),
-            2 => Ok(GgufType::Uint16),
-            3 => Ok(GgufType::Int16),
-            4 => Ok(GgufType::Uint32),
-            5 => Ok(GgufType::Int32),
-            6 => Ok(GgufType::Float32),
-            7 => Ok(GgufType::Bool),
-            8 => Ok(GgufType::String),
-            9 => Ok(GgufType::Array),
-            10 => Ok(GgufType::Uint64),
-            11 => Ok(GgufType::Int64),
-            12 => Ok(GgufType::Float64),
+            0 => Ok(GGUFType::Uint8),
+            1 => Ok(GGUFType::Int8),
+            2 => Ok(GGUFType::Uint16),
+            3 => Ok(GGUFType::Int16),
+            4 => Ok(GGUFType::Uint32),
+            5 => Ok(GGUFType::Int32),
+            6 => Ok(GGUFType::Float32),
+            7 => Ok(GGUFType::Bool),
+            8 => Ok(GGUFType::String),
+            9 => Ok(GGUFType::Array),
+            10 => Ok(GGUFType::Uint64),
+            11 => Ok(GGUFType::Int64),
+            12 => Ok(GGUFType::Float64),
             _ => Err(format!("Unknown GGUF type: {}", value)),
         }
     }
 }
 
-// Trait for extracting typed values from GgufValue
-pub trait FromGgufValue: Sized {
-    fn from_gguf(value: &GgufValue) -> Option<Self>;
+// Trait for extracting typed values from GGUFValue
+pub trait FromGGUFValue: Sized {
+    fn from_gguf(value: &GGUFValue) -> Option<Self>;
 }
 
-impl FromGgufValue for i32 {
-    fn from_gguf(value: &GgufValue) -> Option<Self> {
+impl FromGGUFValue for i32 {
+    fn from_gguf(value: &GGUFValue) -> Option<Self> {
         match value {
-            GgufValue::Int32(v) => Some(*v),
-            GgufValue::Int64(v) => Some(*v as i32),
+            GGUFValue::Int32(v) => Some(*v),
+            GGUFValue::Int64(v) => Some(*v as i32),
             _ => None,
         }
     }
 }
 
-impl FromGgufValue for i64 {
-    fn from_gguf(value: &GgufValue) -> Option<Self> {
+impl FromGGUFValue for i64 {
+    fn from_gguf(value: &GGUFValue) -> Option<Self> {
         match value {
-            GgufValue::Int32(v) => Some(*v as i64),
-            GgufValue::Int64(v) => Some(*v),
+            GGUFValue::Int32(v) => Some(*v as i64),
+            GGUFValue::Int64(v) => Some(*v),
             _ => None,
         }
     }
 }
 
-impl FromGgufValue for u32 {
-    fn from_gguf(value: &GgufValue) -> Option<Self> {
+impl FromGGUFValue for u32 {
+    fn from_gguf(value: &GGUFValue) -> Option<Self> {
         match value {
-            GgufValue::Uint32(v) => Some(*v),
-            GgufValue::Int32(v) if *v >= 0 => Some(*v as u32),
+            GGUFValue::Uint32(v) => Some(*v),
+            GGUFValue::Int32(v) if *v >= 0 => Some(*v as u32),
             _ => None,
         }
     }
 }
 
-impl FromGgufValue for u64 {
-    fn from_gguf(value: &GgufValue) -> Option<Self> {
+impl FromGGUFValue for u64 {
+    fn from_gguf(value: &GGUFValue) -> Option<Self> {
         match value {
-            GgufValue::Uint32(v) => Some(*v as u64),
-            GgufValue::Uint64(v) => Some(*v),
-            GgufValue::Int64(v) if *v >= 0 => Some(*v as u64),
+            GGUFValue::Uint32(v) => Some(*v as u64),
+            GGUFValue::Uint64(v) => Some(*v),
+            GGUFValue::Int64(v) if *v >= 0 => Some(*v as u64),
             _ => None,
         }
     }
 }
 
-impl FromGgufValue for f32 {
-    fn from_gguf(value: &GgufValue) -> Option<Self> {
+impl FromGGUFValue for f32 {
+    fn from_gguf(value: &GGUFValue) -> Option<Self> {
         match value {
-            GgufValue::Float32(v) => Some(*v),
-            GgufValue::Float64(v) => Some(*v as f32),
+            GGUFValue::Float32(v) => Some(*v),
+            GGUFValue::Float64(v) => Some(*v as f32),
             _ => None,
         }
     }
 }
 
-impl FromGgufValue for String {
-    fn from_gguf(value: &GgufValue) -> Option<Self> {
+impl FromGGUFValue for String {
+    fn from_gguf(value: &GGUFValue) -> Option<Self> {
         match value {
-            GgufValue::String(v) => Some(v.clone()),
+            GGUFValue::String(v) => Some(v.clone()),
             _ => None,
         }
     }
 }
 
-impl FromGgufValue for bool {
-    fn from_gguf(value: &GgufValue) -> Option<Self> {
+impl FromGGUFValue for bool {
+    fn from_gguf(value: &GGUFValue) -> Option<Self> {
         match value {
-            GgufValue::Bool(v) => Some(*v),
+            GGUFValue::Bool(v) => Some(*v),
             _ => None,
         }
     }
 }
 
-impl FromGgufValue for Vec<String> {
-    fn from_gguf(value: &GgufValue) -> Option<Self> {
+impl FromGGUFValue for Vec<String> {
+    fn from_gguf(value: &GGUFValue) -> Option<Self> {
         match value {
-            GgufValue::Array(_, elements) => {
+            GGUFValue::Array(_, elements) => {
                 let mut result = Vec::with_capacity(elements.len());
                 for elem in elements {
                     match elem {
-                        GgufValue::String(s) => result.push(s.clone()),
+                        GGUFValue::String(s) => result.push(s.clone()),
                         _ => return None,
                     }
                 }
@@ -827,16 +827,16 @@ impl FromGgufValue for Vec<String> {
     }
 }
 
-impl FromGgufValue for Vec<i32> {
-    fn from_gguf(value: &GgufValue) -> Option<Self> {
+impl FromGGUFValue for Vec<i32> {
+    fn from_gguf(value: &GGUFValue) -> Option<Self> {
         match value {
-            GgufValue::Array(_, elements) => {
+            GGUFValue::Array(_, elements) => {
                 let mut result = Vec::with_capacity(elements.len());
                 for elem in elements {
                     match elem {
-                        GgufValue::Int32(v) => result.push(*v),
-                        GgufValue::Int64(v) => result.push(*v as i32),
-                        GgufValue::Float32(v) => result.push(*v as i32),
+                        GGUFValue::Int32(v) => result.push(*v),
+                        GGUFValue::Int64(v) => result.push(*v as i32),
+                        GGUFValue::Float32(v) => result.push(*v as i32),
                         _ => return None,
                     }
                 }
@@ -847,15 +847,15 @@ impl FromGgufValue for Vec<i32> {
     }
 }
 
-impl FromGgufValue for Vec<f32> {
-    fn from_gguf(value: &GgufValue) -> Option<Self> {
+impl FromGGUFValue for Vec<f32> {
+    fn from_gguf(value: &GGUFValue) -> Option<Self> {
         match value {
-            GgufValue::Array(_, elements) => {
+            GGUFValue::Array(_, elements) => {
                 let mut result = Vec::with_capacity(elements.len());
                 for elem in elements {
                     match elem {
-                        GgufValue::Float32(v) => result.push(*v),
-                        GgufValue::Float64(v) => result.push(*v as f32),
+                        GGUFValue::Float32(v) => result.push(*v),
+                        GGUFValue::Float64(v) => result.push(*v as f32),
                         _ => return None,
                     }
                 }
@@ -866,18 +866,18 @@ impl FromGgufValue for Vec<f32> {
     }
 }
 
-impl FromGgufValue for Vec<u8> {
-    fn from_gguf(value: &GgufValue) -> Option<Self> {
+impl FromGGUFValue for Vec<u8> {
+    fn from_gguf(value: &GGUFValue) -> Option<Self> {
         match value {
-            GgufValue::Array(_, elements) => {
+            GGUFValue::Array(_, elements) => {
                 let mut result = Vec::with_capacity(elements.len());
                 for elem in elements {
                     match elem {
-                        GgufValue::Uint8(v) => result.push(*v),
-                        GgufValue::Int32(v) if *v >= 0 && *v <= 255 => {
+                        GGUFValue::Uint8(v) => result.push(*v),
+                        GGUFValue::Int32(v) if *v >= 0 && *v <= 255 => {
                             result.push(*v as u8)
                         }
-                        GgufValue::Uint32(v) if *v <= 255 => {
+                        GGUFValue::Uint32(v) if *v <= 255 => {
                             result.push(*v as u8)
                         }
                         _ => return None,
@@ -985,7 +985,7 @@ pub struct TokenizerMetadata {
     pub byte_fallback: bool,
 }
 
-impl GgufFile {
+impl GGUFFile {
     /// Extract tokenizer metadata from GGUF KV pairs
     pub fn tokenizer_metadata(&self) -> Result<TokenizerMetadata, String> {
         // Tokenizer type
@@ -1083,11 +1083,11 @@ mod tests {
 
     #[test]
     fn test_gguf_type_conversion() {
-        assert_eq!(GgufType::try_from(0), Ok(GgufType::Uint8));
-        assert_eq!(GgufType::try_from(5), Ok(GgufType::Int32));
-        assert_eq!(GgufType::try_from(8), Ok(GgufType::String));
+        assert_eq!(GGUFType::try_from(0), Ok(GGUFType::Uint8));
+        assert_eq!(GGUFType::try_from(5), Ok(GGUFType::Int32));
+        assert_eq!(GGUFType::try_from(8), Ok(GGUFType::String));
         assert_eq!(
-            GgufType::try_from(-1),
+            GGUFType::try_from(-1),
             Err("Unknown GGUF type: -1".to_string())
         );
     }

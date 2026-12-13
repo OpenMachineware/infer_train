@@ -1,7 +1,7 @@
 // Prefill performance test
 
 use infer_train::inference::{ForwardExecutor, SimpleModel};
-use infer_train::model::GgufFile;
+use infer_train::model::GGUFFile;
 use infer_train::tokenizer::create_tokenizer;
 use std::time::Instant;
 
@@ -14,7 +14,7 @@ fn main() {
     let model_path = &args[1];
 
     // Load model
-    let gguf = GgufFile::load(model_path).expect("Failed to load model");
+    let gguf = GGUFFile::load(model_path).expect("Failed to load model");
     let tokenizer = create_tokenizer(
         gguf.tokenizer_metadata().expect("Failed to get metadata"),
     )

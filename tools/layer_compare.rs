@@ -22,7 +22,7 @@
 
 use clap::{Parser, Subcommand};
 use infer_train::inference::{ForwardExecutor, SimpleModel};
-use infer_train::model::GgufFile;
+use infer_train::model::GGUFFile;
 use infer_train::tokenizer::create_tokenizer;
 
 #[derive(Parser)]
@@ -163,7 +163,7 @@ enum CompareMode {
 fn main() {
     let cli = Cli::parse();
 
-    let gguf = GgufFile::load(&cli.model).expect("Failed to load model");
+    let gguf = GGUFFile::load(&cli.model).expect("Failed to load model");
     let meta =
         gguf.tokenizer_metadata().expect("Failed to get tokenizer metadata");
     let tokenizer = create_tokenizer(meta).expect("Failed to create tokenizer");
@@ -264,7 +264,7 @@ fn parse_tokens_opt(
         return s.split(',').filter_map(|t| t.trim().parse().ok()).collect();
     }
     if let Some(p) = prompt {
-        let gguf = GgufFile::load(model_path).unwrap();
+        let gguf = GGUFFile::load(model_path).unwrap();
         let meta = gguf.tokenizer_metadata().unwrap();
         let tokenizer = create_tokenizer(meta).unwrap();
         return tokenizer.encode(&p).unwrap();
@@ -318,7 +318,7 @@ fn diagnose_model(model_path: &str, tokens: Vec<u32>, verbose: bool) {
     let mut issues: Vec<String> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
 
-    let gguf = GgufFile::load(model_path).expect("Failed to load model");
+    let gguf = GGUFFile::load(model_path).expect("Failed to load model");
     let tokenizer = create_tokenizer(
         gguf.tokenizer_metadata().expect("Failed to get metadata"),
     )
@@ -567,7 +567,7 @@ fn compare_logits(
     println!("\n=== Logits Comparison ===");
     println!("Tokens: {:?}", tokens);
 
-    let gguf = GgufFile::load(model_path).expect("Failed to load model");
+    let gguf = GGUFFile::load(model_path).expect("Failed to load model");
     let tokenizer = create_tokenizer(
         gguf.tokenizer_metadata().expect("Failed to get metadata"),
     )
@@ -608,7 +608,7 @@ fn compare_full(
     println!("Tokens: {:?}", tokens);
     println!("Tracing first {} tokens", trace_tokens);
 
-    let gguf = GgufFile::load(model_path).expect("Failed to load model");
+    let gguf = GGUFFile::load(model_path).expect("Failed to load model");
     let tokenizer = create_tokenizer(
         gguf.tokenizer_metadata().expect("Failed to get metadata"),
     )
@@ -630,7 +630,7 @@ fn compare_full(
         println!("\n=== Token {} (id={}) ===", i, token);
 
         // Show embedding (need to reload model)
-        let gguf2 = GgufFile::load(model_path).expect("Failed to load model");
+        let gguf2 = GGUFFile::load(model_path).expect("Failed to load model");
         let tok2 = create_tokenizer(
             gguf2.tokenizer_metadata().expect("Failed to get metadata"),
         )
@@ -667,7 +667,7 @@ fn compare_full(
 fn trace_single_token(model_path: &str, token_id: u32, verbose: bool) {
     println!("\n=== Single Token Trace: {} ===", token_id);
 
-    let gguf = GgufFile::load(model_path).expect("Failed to load model");
+    let gguf = GGUFFile::load(model_path).expect("Failed to load model");
     let tokenizer = create_tokenizer(
         gguf.tokenizer_metadata().expect("Failed to get metadata"),
     )
@@ -686,7 +686,7 @@ fn trace_single_token(model_path: &str, token_id: u32, verbose: bool) {
         }
     }
 
-    let gguf2 = GgufFile::load(model_path).expect("Failed to load model");
+    let gguf2 = GGUFFile::load(model_path).expect("Failed to load model");
     let tok2 = create_tokenizer(
         gguf2.tokenizer_metadata().expect("Failed to get metadata"),
     )
@@ -709,7 +709,7 @@ fn compare_prefill(
     println!("\n=== Prefill Comparison ===");
     println!("Tokens: {:?}", tokens);
 
-    let gguf = GgufFile::load(model_path).expect("Failed to load model");
+    let gguf = GGUFFile::load(model_path).expect("Failed to load model");
     let tokenizer = create_tokenizer(
         gguf.tokenizer_metadata().expect("Failed to get metadata"),
     )
@@ -751,7 +751,7 @@ fn trace_detailed(
     println!("\n=== Detailed Layer Trace ===");
     println!("Tokens: {:?}", tokens);
 
-    let gguf = GgufFile::load(model_path).expect("Failed to load model");
+    let gguf = GGUFFile::load(model_path).expect("Failed to load model");
     let tokenizer = create_tokenizer(
         gguf.tokenizer_metadata().expect("Failed to get metadata"),
     )
@@ -985,7 +985,7 @@ fn analyze_prefill_perf(model_path: &str, tokens: Vec<u32>, iterations: usize) {
     println!("Tokens: {} ({:?})", tokens.len(), tokens);
     println!("Iterations: {}", iterations);
 
-    let gguf = GgufFile::load(model_path).expect("Failed to load model");
+    let gguf = GGUFFile::load(model_path).expect("Failed to load model");
     let tokenizer = create_tokenizer(
         gguf.tokenizer_metadata().expect("Failed to get metadata"),
     )
@@ -1003,7 +1003,7 @@ fn analyze_prefill_perf(model_path: &str, tokens: Vec<u32>, iterations: usize) {
 
     for iter in 0..iterations {
         // Reload model each iteration (can't clone)
-        let gguf = GgufFile::load(model_path).expect("Failed to load model");
+        let gguf = GGUFFile::load(model_path).expect("Failed to load model");
         let tokenizer = create_tokenizer(
             gguf.tokenizer_metadata().expect("Failed to get metadata"),
         )
@@ -1050,7 +1050,7 @@ fn debug_layers(
         println!("Target layer: {}", target_layer);
     }
 
-    let gguf = GgufFile::load(model_path).expect("Failed to load model");
+    let gguf = GGUFFile::load(model_path).expect("Failed to load model");
     let tokenizer = create_tokenizer(
         gguf.tokenizer_metadata().expect("Failed to get metadata"),
     )

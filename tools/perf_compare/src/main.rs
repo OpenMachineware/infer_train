@@ -155,10 +155,10 @@ fn run_ours(
     decode_tokens: usize,
 ) -> PerfMetrics {
     use infer_train::inference::{ForwardExecutor, SimpleModel};
-    use infer_train::model::GgufFile;
+    use infer_train::model::GGUFFile;
     use infer_train::tokenizer::create_tokenizer;
 
-    let gguf = GgufFile::load(model_path).expect("Failed to load model");
+    let gguf = GGUFFile::load(model_path).expect("Failed to load model");
     let tokenizer = create_tokenizer(
         gguf.tokenizer_metadata().expect("Failed to get metadata"),
     )
@@ -167,7 +167,7 @@ fn run_ours(
         SimpleModel::load(model_path, tokenizer).expect("Failed to load model");
 
     // Re-create tokenizer for encoding
-    let gguf2 = GgufFile::load(model_path).expect("Failed to load model");
+    let gguf2 = GGUFFile::load(model_path).expect("Failed to load model");
     let tokenizer2 = create_tokenizer(
         gguf2.tokenizer_metadata().expect("Failed to get metadata"),
     )

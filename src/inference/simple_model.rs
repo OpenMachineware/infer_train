@@ -4,7 +4,7 @@
 // Simple model structure for basic inference
 
 use crate::backend::arm::ArmCpuBackend;
-use crate::model::{GgufFile, GgufTensorInfo};
+use crate::model::{GGUFFile, GGUFTensorInfo};
 use crate::tokenizer::Tokenizer;
 use std::collections::HashMap;
 
@@ -127,7 +127,7 @@ impl LayerWeightNames {
 /// Simple model holding weights and config
 pub struct SimpleModel {
     /// GGUF file reference
-    pub gguf: GgufFile,
+    pub gguf: GGUFFile,
     /// Tokenizer
     pub tokenizer: Box<dyn Tokenizer>,
     /// Model config
@@ -156,7 +156,7 @@ pub struct ModelConfig {
 }
 
 impl ModelConfig {
-    pub fn from_gguf(gguf: &GgufFile) -> Self {
+    pub fn from_gguf(gguf: &GGUFFile) -> Self {
         // Try different architecture prefixes
         let arch = gguf
             .get_meta::<String>("general.architecture")
@@ -254,7 +254,7 @@ impl ModelConfig {
     }
 
     /// Detect attention type from architecture name and tensor names
-    fn detect_attention_type(arch: &str, gguf: &GgufFile) -> AttentionType {
+    fn detect_attention_type(arch: &str, gguf: &GGUFFile) -> AttentionType {
         // Check for MLA by looking for MLA-specific tensor names
         let has_mla_tensors = gguf.tensors.iter().any(|t| {
             t.name.contains("attn_kv_a_mqa") || t.name.contains("attn_kv_b")
@@ -288,7 +288,7 @@ impl SimpleModel {
         path: &str,
         tokenizer: Box<dyn Tokenizer>,
     ) -> Result<Self, String> {
-        let gguf = GgufFile::load(path)?;
+        let gguf = GGUFFile::load(path)?;
         let config = ModelConfig::from_gguf(&gguf);
         let backend = ArmCpuBackend::new(0);
 
@@ -317,14 +317,14 @@ impl SimpleModel {
     pub fn get_tensor(&self, name: &str) -> Option<&[u8]> {
         let idx = self.tensor_index.get(name)?;
         let tensor = self.gguf.tensors.get(*idx)?;
-        let size = GgufFile::tensor_size(tensor);
+        let size = GGUFFile::tensor_size(tensor);
 
         let start = self.gguf.data_offset as usize + tensor.offset as usize;
         Some(&self.gguf.data[start..start + size])
     }
 
     /// Get tensor metadata by name (O(1) lookup)
-    pub fn get_tensor_meta(&self, name: &str) -> Option<&GgufTensorInfo> {
+    pub fn get_tensor_meta(&self, name: &str) -> Option<&GGUFTensorInfo> {
         let idx = self.tensor_index.get(name)?;
         self.gguf.tensors.get(*idx)
     }

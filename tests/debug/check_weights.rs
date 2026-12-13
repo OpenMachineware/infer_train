@@ -1,6 +1,6 @@
 //! Check weight values in model
 use half::f16;
-use infer_train::model::gguf::GgufFile;
+use infer_train::model::gguf::GGUFFile;
 use infer_train::types::BlockQ6_K;
 
 fn main() {
@@ -10,7 +10,7 @@ fn main() {
         return;
     }
 
-    let gguf = GgufFile::load(&args[1]).expect("Failed to open GGUF");
+    let gguf = GGUFFile::load(&args[1]).expect("Failed to open GGUF");
 
     // Find token_embd.weight tensor
     let embd_tensor = gguf

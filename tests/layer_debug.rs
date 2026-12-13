@@ -1,13 +1,13 @@
 // Debug layer by layer to find the garbled output source
 use infer_train::inference::{ForwardExecutor, SimpleModel};
-use infer_train::model::GgufFile;
+use infer_train::model::GGUFFile;
 use infer_train::tokenizer::create_tokenizer;
 
 #[test]
 fn layer_debug_test() {
     let model_path =
         "/Users/jia/Desktop/infer_train/Qwen3-0.6B-UD-Q4_K_XL.gguf";
-    let gguf = GgufFile::load(model_path).expect("Failed to load GGUF");
+    let gguf = GGUFFile::load(model_path).expect("Failed to load GGUF");
     let tokenizer_meta =
         gguf.tokenizer_metadata().expect("Failed to get tokenizer metadata");
     let tokenizer =

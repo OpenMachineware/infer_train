@@ -1,12 +1,12 @@
 // Check actual Q5_K weights from the model
 use infer_train::backend::arm::vec_dot;
-use infer_train::model::GgufFile;
+use infer_train::model::GGUFFile;
 use infer_train::types::{BlockQ5_K, BlockQ8_K, QK_K};
 
 fn main() {
     let model_path =
         "/Users/jia/Desktop/infer_train/Qwen3-0.6B-UD-Q4_K_XL.gguf";
-    let gguf = GgufFile::load(model_path).expect("Failed to load GGUF");
+    let gguf = GGUFFile::load(model_path).expect("Failed to load GGUF");
 
     // Get Q projection weights
     let q_tensor = gguf

@@ -3,7 +3,7 @@
 
 use clap::{Parser, Subcommand};
 use infer_train::inference::{ForwardExecutor, SimpleModel};
-use infer_train::model::GgufFile;
+use infer_train::model::GGUFFile;
 use infer_train::tokenizer::{ChatMessage, ChatTemplate, create_tokenizer};
 use infer_train::types::KvCacheType;
 use std::io::{self, Write};
@@ -114,7 +114,7 @@ fn run_cli(
     println!("KV cache type: {:?}", kv_cache_type);
 
     // Load GGUF file for tokenizer
-    let gguf = GgufFile::load(model_path)?;
+    let gguf = GGUFFile::load(model_path)?;
     print_model_info(&gguf);
 
     // Print weight dimensions for verification
@@ -146,7 +146,7 @@ fn run_cli(
     // Get chat template
     let chat_template_str = gguf.kv.iter().find_map(|(key, value)| {
         if key == "tokenizer.chat_template" {
-            if let infer_train::model::GgufValue::String(s) = value {
+            if let infer_train::model::GGUFValue::String(s) = value {
                 return Some(s.clone());
             }
         }
@@ -187,7 +187,7 @@ fn run_cli(
     Ok(())
 }
 
-fn print_model_info(gguf: &GgufFile) {
+fn print_model_info(gguf: &GGUFFile) {
     println!("\n=== Model Info ===");
     println!("GGUF version: {}", gguf.version);
     println!("Number of tensors: {}", gguf.tensors.len());
@@ -221,7 +221,7 @@ fn print_model_info(gguf: &GgufFile) {
     }
 }
 
-fn print_weight_dimensions(gguf: &GgufFile) {
+fn print_weight_dimensions(gguf: &GGUFFile) {
     println!("\n=== Weight Dimension Analysis ===");
 
     // Key weight patterns to check
