@@ -127,6 +127,7 @@ impl QuantizedInputBatch {
 
     /// Interleave Q8_K data to Q8_Kx4 format for efficient batch GEMM
     /// Must be called after quantize_input_batch with Q8_K format
+    /// Uses parallel execution for better performance
     pub fn interleave_q8_k(&mut self, in_features: usize) {
         assert!(self.active == QuantFormat::Q8_K, "Must have Q8_K data first");
         assert!(self.n_tokens % 4 == 0, "n_tokens must be multiple of 4");
@@ -138,45 +139,73 @@ impl QuantizedInputBatch {
             std::mem::zeroed()
         });
 
-        // Interleave groups of 4 tokens
-        for group in 0..n_interleaved {
+        // Parallel interleave: each task processes one group of 4 tokens
+        #[repr(C)]
+        struct InterleaveWork {
+            q8_k_ptr: usize,
+            q8_k_interleaved_ptr: usize,
+            nb_per_token: usize,
+            n_interleaved: usize,
+        }
+
+        unsafe fn interleave_work_fn(
+            group: usize,
+            _tid: usize,
+            data: *const u8,
+        ) {
+            let work = &*(data as *const InterleaveWork);
             let token_start = group * 4;
-            for k_block in 0..nb_per_token {
-                let out_idx = group * nb_per_token + k_block;
-                let out_block = &mut self.q8_k_interleaved[out_idx];
+
+            let q8_k = work.q8_k_ptr as *const BlockQ8_K;
+            let q8_k_interleaved =
+                work.q8_k_interleaved_ptr as *mut BlockQ8_Kx4;
+
+            for k_block in 0..work.nb_per_token {
+                let out_idx = group * work.nb_per_token + k_block;
+                let out_block = &mut *q8_k_interleaved.add(out_idx);
 
                 // Copy scales
                 for i in 0..4 {
-                    let in_idx = (token_start + i) * nb_per_token + k_block;
-                    out_block.d[i] = self.q8_k[in_idx].d;
+                    let in_idx =
+                        (token_start + i) * work.nb_per_token + k_block;
+                    out_block.d[i] = (*q8_k.add(in_idx)).d;
                 }
 
-                // Interleave qs data - follows reference's ggml_quantize_mat_q8_K_4x4_generic:
-                // For blck_size_interleave = 4:
-                // src_offset = (j / 16) * 4 + (j % 4)  - element index
-                // src_id = (j % 16) / 4                  - token index
-                // Layout: each 16-byte block has token0[0-3], token1[0-3], token2[0-3], token3[0-3]
+                // Interleave qs data
                 for j in 0..1024 {
                     let src_offset = (j / 16) * 4 + (j % 4);
                     let src_id = (j % 16) / 4;
                     let in_idx =
-                        (token_start + src_id) * nb_per_token + k_block;
-                    out_block.qs[j] = self.q8_k[in_idx].qs[src_offset];
+                        (token_start + src_id) * work.nb_per_token + k_block;
+                    out_block.qs[j] = (*q8_k.add(in_idx)).qs[src_offset];
                 }
 
-                // Interleave bsums - reference NEON layout:
-                // bsums[0..15] = token 0's 16 bsums
-                // bsums[16..31] = token 1's 16 bsums
-                // bsums[32..47] = token 2's 16 bsums
-                // bsums[48..63] = token 3's 16 bsums
+                // Interleave bsums
                 for tok in 0..4 {
-                    let in_idx = (token_start + tok) * nb_per_token + k_block;
+                    let in_idx =
+                        (token_start + tok) * work.nb_per_token + k_block;
                     for g in 0..16 {
                         out_block.bsums[tok * 16 + g] =
-                            self.q8_k[in_idx].bsums[g];
+                            (*q8_k.add(in_idx)).bsums[g];
                     }
                 }
             }
+        }
+
+        let work = InterleaveWork {
+            q8_k_ptr: self.q8_k.as_ptr() as usize,
+            q8_k_interleaved_ptr: self.q8_k_interleaved.as_mut_ptr() as usize,
+            nb_per_token,
+            n_interleaved,
+        };
+
+        unsafe {
+            crate::backend::thread_pool::parallel_stealing_raw(
+                n_interleaved,
+                crate::backend::thread_pool::optimal_threads(),
+                interleave_work_fn,
+                &work as *const _ as *const u8,
+            );
         }
 
         self.active = QuantFormat::Q8_Kx4;
@@ -322,4 +351,69 @@ pub fn quantize_input_batch(
         }
         _ => Err(format!("Unsupported quant type for batch: {:?}", quant_type)),
     }
+}
+
+/// Fused quantization: quantize F32 input to Q8_K, then interleave in-place
+/// Uses pre-allocated buffer in quant_buf - no heap allocation for interleaved output
+///
+/// Requirements: n_tokens must be a multiple of 4
+pub fn quantize_input_batch_to_q8_k_x4(
+    input: &[f32],
+    hidden_size: usize,
+    n_tokens: usize,
+    quant_buf: &mut QuantizedInputBatch,
+) -> Result<QuantFormat, String> {
+    assert!(
+        n_tokens % 4 == 0,
+        "n_tokens must be multiple of 4 for Q8_Kx4 format"
+    );
+
+    // Step 1: Quantize to Q8_K format (reuses existing optimized code)
+    quant_buf.resize(n_tokens, hidden_size, QuantFormat::Q8_K);
+    let nb_per_token = (hidden_size + QK_K - 1) / QK_K;
+
+    #[repr(C)]
+    struct QuantWork {
+        input_ptr: usize,
+        buf_ptr: usize,
+        hidden_size: usize,
+        nb_per_token: usize,
+    }
+
+    unsafe fn quant_work_fn(token_idx: usize, _tid: usize, data: *const u8) {
+        let work = &*(data as *const QuantWork);
+        let in_start = token_idx * work.hidden_size;
+        let out_start = token_idx * work.nb_per_token;
+        let input_slice = std::slice::from_raw_parts(
+            (work.input_ptr as *const f32).add(in_start),
+            work.hidden_size,
+        );
+        let buf_slice = std::slice::from_raw_parts_mut(
+            (work.buf_ptr as *mut BlockQ8_K).add(out_start),
+            work.nb_per_token,
+        );
+        crate::backend::arm::quant::quantize_q8_k(input_slice, buf_slice);
+    }
+
+    let work = QuantWork {
+        input_ptr: input.as_ptr() as usize,
+        buf_ptr: quant_buf.q8_k.as_mut_ptr() as usize,
+        hidden_size,
+        nb_per_token,
+    };
+
+    unsafe {
+        crate::backend::thread_pool::parallel_stealing_raw(
+            n_tokens,
+            crate::backend::thread_pool::optimal_threads(),
+            quant_work_fn,
+            &work as *const _ as *const u8,
+        );
+    }
+
+    // Step 2: Interleave in-place to Q8_Kx4 format
+    // This is just a memory transformation, no allocation needed
+    quant_buf.interleave_q8_k(hidden_size);
+
+    Ok(QuantFormat::Q8_Kx4)
 }

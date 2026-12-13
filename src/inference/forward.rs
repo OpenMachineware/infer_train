@@ -17,7 +17,7 @@ use crate::backend::arm::{
 use crate::inference::{
     AttentionType, LayerDebugState, LayerWeightNames, QuantFormat,
     QuantizedInput, QuantizedInputBatch, SimpleModel, quantize_input_batch,
-    quantize_input_to,
+    quantize_input_batch_to_q8_k_x4, quantize_input_to,
 };
 use crate::types::*;
 
@@ -184,15 +184,6 @@ pub struct ForwardExecutor {
     #[cfg(target_arch = "aarch64")]
     repacked_weights:
         std::cell::RefCell<std::collections::HashMap<String, RepackedWeight>>,
-    /// Cached repacked input for interleaved GEMM (key: (in_features, n_tokens))
-    /// Avoids redundant repack when gate and up projections share the same input
-    #[cfg(target_arch = "aarch64")]
-    repacked_input: std::cell::RefCell<
-        std::collections::HashMap<
-            (usize, usize),
-            Vec<crate::types::BlockQ8_Kx4>,
-        >,
-    >,
 }
 
 impl ForwardExecutor {
@@ -376,8 +367,6 @@ impl ForwardExecutor {
             ),
             #[cfg(target_arch = "aarch64")]
             repacked_weights: RefCell::new(std::collections::HashMap::new()),
-            #[cfg(target_arch = "aarch64")]
-            repacked_input: RefCell::new(std::collections::HashMap::new()),
         }
     }
 
@@ -506,10 +495,8 @@ impl ForwardExecutor {
         self.arena.reset();
         self.ensure_kv_capacity_batch(n_tokens);
 
-        // Clear input repack cache for new prefill batch
-        // Previous batch's repacked input is no longer valid
-        #[cfg(target_arch = "aarch64")]
-        self.repacked_input.borrow_mut().clear();
+        // Clear weight repack cache for new session
+        // Note: Input is now quantized directly to interleaved format, no cache needed
 
         let config = self.model.config();
         let hidden_size = config.hidden_size;
@@ -1112,10 +1099,10 @@ impl ForwardExecutor {
         )?;
         self.time_op("attn_norm", t_norm.elapsed().as_micros() as u64);
 
-        // Quantize batch input
+        // Quantize batch input (uses fused quantization when possible)
         let quant_type = self.get_weight_quant_type(&weights.attn_q);
         let t_quant = std::time::Instant::now();
-        quantize_input_batch(
+        Self::quantize_batch_input(
             normed_attn,
             hidden_size,
             n_tokens,
@@ -1298,11 +1285,11 @@ impl ForwardExecutor {
         self.time_op("attention", t_attn.elapsed().as_micros() as u64);
 
         // Batch output projection - use optimized graph path
-        // Quantize attention output first
+        // Quantize attention output first (uses fused quantization when possible)
         let o_proj_quant_type =
             self.get_weight_quant_type(&weights.attn_output);
         let t_o_quant = std::time::Instant::now();
-        quantize_input_batch(
+        Self::quantize_batch_input(
             attn_output,
             hidden_size,
             n_tokens,
@@ -1337,9 +1324,9 @@ impl ForwardExecutor {
         )?;
         self.time_op("ffn_norm", t_ffn_norm.elapsed().as_micros() as u64);
 
-        // Quantize FFN batch input
+        // Quantize FFN batch input (uses fused quantization when possible)
         let t_ffn_quant = std::time::Instant::now();
-        quantize_input_batch(
+        Self::quantize_batch_input(
             normed_ffn,
             hidden_size,
             n_tokens,
@@ -1368,11 +1355,11 @@ impl ForwardExecutor {
         self.time_op("swiglu", t_swiglu.elapsed().as_micros() as u64);
 
         // Batch Down projection - use optimized graph path
-        // Quantize gate output (intermediate_size dimension)
+        // Quantize gate output (intermediate_size dimension, uses fused quantization when possible)
         let down_proj_quant_type =
             self.get_weight_quant_type(&weights.ffn_down);
         let t_down_quant = std::time::Instant::now();
-        quantize_input_batch(
+        Self::quantize_batch_input(
             gate,
             intermediate_size,
             n_tokens,
@@ -2630,6 +2617,7 @@ impl ForwardExecutor {
 
     /// Interleaved GEMM path for batch inference
     /// Requires: n_tokens % 4 == 0, out_features % 8 == 0
+    /// Uses pre-quantized Q8_Kx4 format from quant_buf_batch
     #[cfg(target_arch = "aarch64")]
     fn linear_gemm_batch_interleaved(
         &self,
@@ -2642,27 +2630,14 @@ impl ForwardExecutor {
             gemm_q4_k_x8_q8_k_x4, gemm_q5_k_x8_q8_k_x4, gemm_q6_k_x8_q8_k_x4,
         };
         use crate::backend::arm::repack::{
-            repack_input_q8_k, repack_weight_q4_k, repack_weight_q5_k,
-            repack_weight_q6_k,
+            repack_weight_q4_k, repack_weight_q5_k, repack_weight_q6_k,
         };
         use crate::types::{BlockQ4_K, BlockQ5_K, BlockQ6_K};
 
         let nb = in_features / QK_K;
-        let q8_k_input = &self.quant_buf_batch.q8_k;
 
-        // Get or create cached repacked input
-        // Key: (in_features, n_tokens) - same input is reused for gate and up projections
-        let input_key = (in_features, n_tokens);
-        {
-            let mut cache = self.repacked_input.borrow_mut();
-            if !cache.contains_key(&input_key) {
-                let repacked =
-                    repack_input_q8_k(q8_k_input, n_tokens, in_features);
-                cache.insert(input_key, repacked);
-            }
-        }
-        let cache = self.repacked_input.borrow();
-        let input_interleaved = cache.get(&input_key).unwrap();
+        // Use the pre-quantized interleaved input directly
+        let input_interleaved = &self.quant_buf_batch.q8_k_interleaved;
 
         // Process each weight
         for (i, weight_name) in weight_names.iter().enumerate() {
@@ -2843,6 +2818,45 @@ impl ForwardExecutor {
             .get_tensor_meta(weight_name)
             .map(|t| t.quant_type)
             .unwrap_or(QuantType::F32)
+    }
+
+    /// Quantize batch input using optimal path
+    /// Uses fused quantization when possible (K-quant + n_tokens % 4 == 0)
+    fn quantize_batch_input(
+        input: &[f32],
+        hidden_size: usize,
+        n_tokens: usize,
+        quant_type: QuantType,
+        quant_buf: &mut QuantizedInputBatch,
+    ) -> Result<QuantFormat, String> {
+        // Use fused quantization for K-quant formats when n_tokens is multiple of 4
+        let is_k_quant = matches!(
+            quant_type,
+            QuantType::Q4_K
+                | QuantType::Q5_K
+                | QuantType::Q6_K
+                | QuantType::Q8_K
+                | QuantType::IQ4_XS
+        );
+
+        if is_k_quant && n_tokens % 4 == 0 && n_tokens >= 4 {
+            // Fused quantization: directly generate Q8_Kx4 interleaved format
+            quantize_input_batch_to_q8_k_x4(
+                input,
+                hidden_size,
+                n_tokens,
+                quant_buf,
+            )
+        } else {
+            // Standard quantization
+            quantize_input_batch(
+                input,
+                hidden_size,
+                n_tokens,
+                quant_type,
+                quant_buf,
+            )
+        }
     }
 
     fn final_norm(&mut self) -> Result<(), String> {
