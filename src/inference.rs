@@ -17,7 +17,7 @@ pub use engine::InferenceEngine;
 pub use forward::{ForwardExecutor, OpTiming, TimingStats};
 pub use input::{
     QuantFormat, QuantizedInput, QuantizedInputBatch, quantize_input_batch,
-    quantize_input_batch_to_q8_k_x4, quantize_input_to,
+    quantize_input_to,
 };
 pub use simple_model::{
     AttentionType, LayerWeightNames, ModelConfig, SimpleModel,
