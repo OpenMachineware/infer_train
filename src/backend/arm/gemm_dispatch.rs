@@ -1,5 +1,7 @@
 // GEMM dispatch system - routes to optimal kernel based on format, platform, and size
-// Each kernel decides if it can handle the request; fallback to vec_dot if none can
+// Follows llama.cpp's multi-layer fallback pattern:
+// 1. Try interleaved (for F32/Q8_0 input with repacked weights)
+// 2. Fallback to standard GEMM with vec_dot
 
 use crate::types::{QK_K, QK8_0, QuantType};
 
@@ -9,7 +11,7 @@ use crate::types::{QK_K, QK8_0, QuantType};
 pub struct GemmRequest {
     /// Weight quantization type
     pub weight_type: QuantType,
-    /// Input quantization type (Q8_0 or Q8_K)
+    /// Input quantization type
     pub input_type: InputType,
     /// Number of output rows (M)
     pub out_features: usize,
@@ -19,11 +21,17 @@ pub struct GemmRequest {
     pub n_tokens: usize,
     /// Number of threads
     pub n_threads: usize,
+    /// Whether weights have been repacked (pre-interleaved)
+    pub weights_repacked: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputType {
+    /// F32 input (can use interleaved path like llama.cpp's repack path)
+    F32,
+    /// Q8_0 quantized input
     Q8_0,
+    /// Q8_K quantized input
     Q8_K,
 }
 
@@ -31,8 +39,10 @@ pub enum InputType {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GemmKernel {
     /// Interleaved GEMM (cache-efficient for batch >= 4)
+    /// Best for: F32 input, Q8_0 input with supported formats
     Interleaved,
-    /// Standard GEMM with work-stealing
+    /// Standard GEMM with work-stealing and vec_dot
+    /// Best for: Q8_K input, formats where interleaved is slower
     Standard,
 }
 
@@ -53,7 +63,14 @@ impl GemmRequest {
             in_features,
             n_tokens,
             n_threads,
+            weights_repacked: false,
         }
+    }
+
+    /// Create a request with repacked weights flag
+    pub fn with_repacked(mut self, repacked: bool) -> Self {
+        self.weights_repacked = repacked;
+        self
     }
 
     /// Select the optimal kernel for this request
@@ -69,7 +86,7 @@ impl GemmRequest {
     }
 
     /// Check if interleaved GEMM can handle this request
-    /// Each format has its own conditions based on performance data
+    /// Based on llama.cpp's extra_buffer_type::supports_op logic
     fn can_use_interleaved(&self) -> bool {
         // Batch size requirement: need at least 4 tokens for interleaving
         if self.n_tokens % 4 != 0 {
@@ -78,6 +95,13 @@ impl GemmRequest {
 
         // Dimension requirements
         match self.input_type {
+            InputType::F32 => {
+                // F32 input: can use interleaved like llama.cpp's repack path
+                // Requires out_features % 8 == 0
+                if self.out_features % 8 != 0 {
+                    return false;
+                }
+            }
             InputType::Q8_K => {
                 // Q8_K input requires out_features % 8 == 0
                 if self.out_features % 8 != 0 {
@@ -99,26 +123,46 @@ impl GemmRequest {
         }
 
         // Format-specific performance check
-        // Based on benchmark data:
-        //   Q5_K: interleaved 920 GFLOPS vs standard 398 GFLOPS (+131%)
-        //   IQ4_XS: interleaved 110 GFLOPS vs standard 556 GFLOPS (-80%)
         self.is_interleaved_faster_for_format()
     }
 
     /// Check if interleaved GEMM is faster than standard for this format
-    /// This is the key decision point - based on actual performance measurements
+    /// Based on actual performance measurements and llama.cpp's behavior
     fn is_interleaved_faster_for_format(&self) -> bool {
         match self.weight_type {
-            // K-quants: interleaved is significantly faster
-            QuantType::Q4_K | QuantType::Q5_K | QuantType::Q6_K => true,
+            // Q4_K/Q5_K: interleaved is faster for F32/Q8_0 input
+            // For Q8_K input, interleaved may still be faster but with cache issues
+            QuantType::Q4_K | QuantType::Q5_K => {
+                match self.input_type {
+                    // F32: use interleaved (like llama.cpp's repack path)
+                    InputType::F32 => true,
+                    // Q8_0: use interleaved (good performance)
+                    InputType::Q8_0 => true,
+                    // Q8_K: interleaved has cache issues, but still faster
+                    InputType::Q8_K => true,
+                }
+            }
+
+            // Q6_K: Standard GEMM is preferred due to better cache behavior
+            // Interleaved can be used for F32 input if weights are repacked
+            QuantType::Q6_K => {
+                match self.input_type {
+                    // F32 with repacked weights: can use interleaved
+                    InputType::F32 => self.weights_repacked,
+                    // Q8_0/Q8_K: standard is better
+                    _ => false,
+                }
+            }
 
             // Q4_0/Q5_0 with Q8_0 input: interleaved is faster
             QuantType::Q4_0 | QuantType::Q5_0 | QuantType::Q8_0 => {
-                self.input_type == InputType::Q8_0
+                matches!(self.input_type, InputType::Q8_0 | InputType::F32)
             }
 
-            // IQ4_NL: interleaved is faster with Q8_0 input
-            QuantType::IQ4_NL => self.input_type == InputType::Q8_0,
+            // IQ4_NL: interleaved is faster with Q8_0/F32 input
+            QuantType::IQ4_NL => {
+                matches!(self.input_type, InputType::Q8_0 | InputType::F32)
+            }
 
             // IQ4_XS: interleaved is SLOWER (5x) due to non-linear quantization overhead
             // Standard GEMM with vec_dot is preferred
@@ -155,16 +199,72 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_q5_k_uses_interleaved() {
+    fn test_q5_k_f32_uses_interleaved() {
+        // Like llama.cpp's repack path
+        let kernel = select_gemm_kernel(
+            QuantType::Q5_K,
+            InputType::F32,
+            8960,
+            1536,
+            512,
+            8,
+        );
+        assert_eq!(kernel, GemmKernel::Interleaved);
+    }
+
+    #[test]
+    fn test_q5_k_q8_k_uses_interleaved() {
         let kernel = select_gemm_kernel(
             QuantType::Q5_K,
             InputType::Q8_K,
-            8960, // out_features
-            1536, // in_features
-            512,  // n_tokens
-            8,    // n_threads
+            8960,
+            1536,
+            512,
+            8,
         );
         assert_eq!(kernel, GemmKernel::Interleaved);
+    }
+
+    #[test]
+    fn test_q6_k_q8_k_uses_standard() {
+        let kernel = select_gemm_kernel(
+            QuantType::Q6_K,
+            InputType::Q8_K,
+            8960,
+            1536,
+            512,
+            8,
+        );
+        assert_eq!(kernel, GemmKernel::Standard);
+    }
+
+    #[test]
+    fn test_q6_k_f32_without_repack_uses_standard() {
+        let req = GemmRequest::new(
+            QuantType::Q6_K,
+            InputType::F32,
+            8960,
+            1536,
+            512,
+            8,
+        );
+        // Without repacked weights, should use standard
+        assert_eq!(req.select_kernel(), GemmKernel::Standard);
+    }
+
+    #[test]
+    fn test_q6_k_f32_with_repack_uses_interleaved() {
+        let req = GemmRequest::new(
+            QuantType::Q6_K,
+            InputType::F32,
+            8960,
+            1536,
+            512,
+            8,
+        )
+        .with_repacked(true);
+        // With repacked weights, can use interleaved
+        assert_eq!(req.select_kernel(), GemmKernel::Interleaved);
     }
 
     #[test]
