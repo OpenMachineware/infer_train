@@ -124,15 +124,64 @@ if !use_parallel {
 - [ ] 我们可能需要支持 F32 输入的 interleaved GEMM
 - [ ] 实现权重重排 (repack) 功能
 
+## 已完成的优化
+
+### 1. 输入重排缓存 ✅
+
+添加了 `repacked_input` 缓存，避免 gate 和 up 投影共享相同输入时的冗余重排。
+
+- 缓存键: `(in_features, n_tokens)`
+- 在每个新的 prefill batch 开始时清除缓存
+- 减少约 50% 的输入重排开销
+
+### 2. 权重重排缓存 ✅
+
+权重在首次使用时重排并缓存，后续调用直接使用缓存。
+
+## 性能差距分析
+
+### 1.5B 模型性能差距原因
+
+1. **FFN 占用 73% 时间**
+   - gate_up_proj: 744 ms (两个 8960x1536 GEMM)
+   - down_proj: 738 ms (一个 1536x8960 GEMM)
+   - GEMM GFLOPS: ~1000 (与基准测试一致)
+
+2. **缓存效率问题**
+   - down_proj: L1 miss rate 87.6%
+   - Weight per chunk: 788 KB > L1 cache (192 KB)
+   - 导致大量 L2/L3 访问
+
+3. **llama.cpp 优化**
+   - 使用 llamafile_sgemm (支持 F32/F16/BF16)
+   - 我们的 Q8_K 输入路径没有类似优化
+
+### 潜在优化方向
+
+1. **减小 chunk size**: 从 128 减到 32 或更小
+2. **K分块**: 像 decode 路径一样使用 K分块
+3. **F32 输入路径**: 类似 llama.cpp 的 repack 路径
+4. **SIMD 优化**: 进一步优化 vec_dot 函数
+
 ## 性能数据
 
 ### 当前性能 (8线程, M1 Max)
 
-| 指标 | 数值 |
-|------|------|
-| Prefill (512 tokens) | 500 t/s |
-| Decode only | 121 t/s |
-| Decode after prefill | 51 t/s (KV cache 查找开销) |
+| 模型 | Prefill (512 tokens) | llama.cpp | 差距 |
+|------|---------------------|-----------|------|
+| 0.6B Q4_K | 551 t/s | 596 t/s | -7.5% |
+| 1.5B Q5_K | 237 t/s | 360 t/s | -34.2% |
+
+### 时间分解 (1.5B 模型)
+
+| 操作 | 时间 | 占比 |
+|------|------|------|
+| FFN gate+up | 744 ms | 34.5% |
+| FFN down | 738 ms | 34.2% |
+| Attention | 243 ms | 11.3% |
+| QKV+O proj | 226 ms | 10.5% |
+| SwiGLU | 96 ms | 4.4% |
+| 其他 | 28 ms | 1.3% |
 
 ### 线程扩展
 
