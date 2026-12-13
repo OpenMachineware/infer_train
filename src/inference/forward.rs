@@ -6,7 +6,7 @@
 use std::cell::RefCell;
 
 use crate::backend::arm::{
-    activation::silu_f32_inplace,
+    activation::{silu_f32_inplace, swiglu_f32_inplace},
     flash_attn::{
         flash_attn_f16, flash_attn_multihead_causal_tiled_f16,
         flash_attn_q8_0_optimized,
@@ -908,36 +908,33 @@ impl ForwardExecutor {
         // SwiGLU with parallel quantization of gate for Down projection
         let t_swiglu = std::time::Instant::now();
 
-        // Apply SiLU to gate
-        silu_f32_inplace(gate);
+        let gate_after_silu = if self.debug_mode {
+            // Debug mode: save intermediate states
+            silu_f32_inplace(gate);
+            let saved = Some(gate.to_vec());
+            for i in 0..config.intermediate_size {
+                gate[i] *= up[i];
+            }
+            saved
+        } else {
+            // Fast path: fused NEON kernel
+            swiglu_f32_inplace(gate, up);
+            None
+        };
 
-        // Save gate after SiLU for debugging
-        let gate_after_silu =
-            if self.debug_mode { Some(gate.to_vec()) } else { None };
-
-        // Element-wise multiply gate * up, and quantize in-place
-        // This prepares the input for Down projection while computing SwiGLU
+        // Quantize gate * up for Down projection
+        // gate now contains silu(gate) * up result
         let gate_nb = (config.intermediate_size + QK_K - 1) / QK_K;
         if self.gate_q8k.len() < gate_nb {
             self.gate_q8k.resize(gate_nb, unsafe { std::mem::zeroed() });
         }
-
-        // We need a temporary buffer for gate * up result
-        let gate_times_up: &mut [f32] =
-            self.arena.alloc_zeroed(config.intermediate_size);
-
-        for i in 0..config.intermediate_size {
-            gate_times_up[i] = gate[i] * up[i];
-        }
-
-        // Quantize gate * up for Down projection (can be done in parallel with other work)
-        quant::quantize_q8_k(gate_times_up, &mut self.gate_q8k[..gate_nb]);
+        quant::quantize_q8_k(gate, &mut self.gate_q8k[..gate_nb]);
 
         self.time_op("swiglu", t_swiglu.elapsed().as_micros() as u64);
 
         // Save gate * up for debugging
         let gate_times_up_debug =
-            if self.debug_mode { Some(gate_times_up.to_vec()) } else { None };
+            if self.debug_mode { Some(gate.to_vec()) } else { None };
 
         // Down projection using pre-quantized input (gate * up)
         // Input was already quantized during SwiGLU phase
@@ -1365,13 +1362,9 @@ impl ForwardExecutor {
         )?;
         self.time_op("gate_up_proj", t_gate_up.elapsed().as_micros() as u64);
 
-        // Batch SwiGLU - inplace on gate
+        // Batch SwiGLU - fused NEON kernel
         let t_swiglu = std::time::Instant::now();
-        silu_f32_inplace(gate);
-        // Element-wise multiply gate * up
-        for i in 0..n_tokens * intermediate_size {
-            gate[i] *= up[i];
-        }
+        swiglu_f32_inplace(gate, up);
         self.time_op("swiglu", t_swiglu.elapsed().as_micros() as u64);
 
         // Batch Down projection - use optimized graph path
