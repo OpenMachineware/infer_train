@@ -1,23 +1,28 @@
 // SPDX-License-Identifier: Apache-2.0-or-later
 // Copyright 2026 Jia Liu
 
-//! Performance benchmark tool
+//! Performance benchmark tool (对标 llama-bench)
 //!
 //! Usage:
-//!   infer-train-bench -m <model.gguf> -p 512 -n 128
+//!   infer-train-bench -m <model.gguf> -t 8 -p 512 -n 128 --kv-type f16
 //!
 //! Matches llama-bench behavior:
-//! - Warmup: full prompt + 1 token generation
-//! - Uses average ± stdev for results
-//! - Separate pp and tg tests
+//!   llama-bench -m model.gguf -t 8 -p 512 -n 128 -ctk f16 -ctv f16 -ngl 0
+//!
+//! Output format matches llama-bench markdown table.
+//!
+//! Performance targets vs llama-bench CPU backend:
+//! - pp512: aim for >80% of llama-bench throughput
+//! - tg128: aim for >80% of llama-bench throughput
 
 use clap::Parser;
 use infer_train::inference::{ForwardExecutor, SimpleModel};
 use infer_train::model::GgufFile;
 use infer_train::tokenizer::create_tokenizer;
+use infer_train::types::KvCacheType;
 use std::time::Instant;
 
-/// LLM inference benchmark tool
+/// LLM inference benchmark tool (对标 llama-bench)
 #[derive(Parser, Debug)]
 #[command(name = "infer-train-bench")]
 #[command(author, version, about)]
@@ -27,20 +32,29 @@ struct Args {
     model: String,
 
     /// Number of prompt tokens to process (prefill)
+    /// llama-bench equivalent: -p
     #[arg(short = 'p', long, default_value = "512")]
     n_prompt: usize,
 
     /// Number of tokens to generate (decode)
+    /// llama-bench equivalent: -n
     #[arg(short = 'n', long, default_value = "128")]
     n_gen: usize,
 
     /// Number of repetitions for each test
+    /// llama-bench equivalent: -r
     #[arg(short, long, default_value = "5")]
     reps: usize,
 
     /// Number of threads (0 = auto)
-    #[arg(short, long, default_value = "0")]
+    /// llama-bench equivalent: -t
+    #[arg(short, long, default_value = "8")]
     threads: usize,
+
+    /// KV cache type: f16 (default) or q8_0
+    /// llama-bench equivalent: -ctk/-ctv
+    #[arg(long, default_value = "f16")]
+    kv_type: String,
 }
 
 /// Calculate average of a slice
@@ -65,6 +79,12 @@ fn stdev(values: &[f64]) -> f64 {
 fn main() {
     let args = Args::parse();
 
+    // Parse KV cache type
+    let kv_cache_type =
+        KvCacheType::from_str(&args.kv_type).unwrap_or_else(|| {
+            panic!("Invalid KV type: {}. Use 'f16' or 'q8_0'", args.kv_type)
+        });
+
     // Load model once
     let gguf = GgufFile::load(&args.model).expect("Failed to load GGUF");
     let meta =
@@ -72,6 +92,8 @@ fn main() {
     let tokenizer = create_tokenizer(meta).expect("Failed to create tokenizer");
     let model = SimpleModel::load(&args.model, tokenizer)
         .expect("Failed to load model");
+
+    // Get model metadata
     let model_name = gguf
         .kv
         .get("general.name")
@@ -81,22 +103,53 @@ fn main() {
         })
         .unwrap_or_else(|| "unknown".to_string());
 
+    let model_size_mb = gguf
+        .tensors
+        .iter()
+        .map(|t| GgufFile::tensor_size(t) as f64 / (1024.0 * 1024.0))
+        .sum::<f64>();
+
+    // Estimate parameter count from tensor byte sizes
+    // For Q4_K, each element uses ~0.5 bytes on average (4 bits per element + overhead)
+    // So params ≈ size_in_bytes * 2 (rough estimate for 4-bit quantization)
+    let n_params = model_size_mb * 1024.0 * 1024.0 * 2.0 / 1e6;
+
     // Get actual thread count
     let actual_threads =
         if args.threads == 0 { num_cpus::get() } else { args.threads };
 
-    // Create executor
-    let mut executor =
-        ForwardExecutor::new_with_threads(model, args.threads, args.threads);
+    // Print model config
+    let config = model.config();
+    println!(
+        "Model config: hidden={}, intermediate={}, n_heads={}, n_kv_heads={}, head_dim={}, n_layers={}",
+        config.hidden_size,
+        config.intermediate_size,
+        config.n_heads,
+        config.n_kv_heads,
+        config.head_dim(),
+        config.n_layers
+    );
+
+    // Create executor with KV cache type
+    let mut executor = ForwardExecutor::new_with_threads_and_kv_type(
+        model,
+        actual_threads,
+        actual_threads,
+        kv_cache_type,
+    );
     executor.enable_timing();
 
-    // Print header
-    println!("| model | backend | threads | test | t/s |");
-    println!("|-------|---------|---------|------|-----|");
+    // Print header (match llama-bench format)
+    println!(
+        "| model | size | params | backend | threads | kv-type | test | t/s |"
+    );
+    println!(
+        "|-------|-----:|-------:|---------|--------:|---------|------|-----|"
+    );
 
     // ========== Prompt (prefill) test ==========
     if args.n_prompt > 0 {
-        // Warmup: process full prompt (matches llama-bench)
+        // Warmup: process full prompt
         let warmup_tokens: Vec<u32> = (0..args.n_prompt).map(|_| 1).collect();
         if args.n_prompt > 1 {
             let _ = executor.forward_batch(&warmup_tokens);
@@ -116,21 +169,26 @@ fn main() {
         // Calculate average and stdev
         let avg_pp = avg(&pp_times);
         let std_pp = stdev(&pp_times);
-
-        // t/s = tokens / (seconds)
         let pp_tps = args.n_prompt as f64 / (avg_pp / 1000.0);
         let pp_tps_std = args.n_prompt as f64 * (std_pp / 1000.0)
             / (avg_pp / 1000.0).powi(2);
 
         println!(
-            "| {} | CPU | {} | pp{} | {:.2} ± {:.2} |",
-            model_name, actual_threads, args.n_prompt, pp_tps, pp_tps_std
+            "| {} | {:.0} MiB | {:.0} M | CPU | {} | {} | pp{} | {:.2} ± {:.2} |",
+            model_name,
+            model_size_mb,
+            n_params,
+            actual_threads,
+            args.kv_type,
+            args.n_prompt,
+            pp_tps,
+            pp_tps_std
         );
     }
 
     // ========== Generation (decode) test ==========
     if args.n_gen > 0 {
-        // Warmup: generate just 1 token (matches llama-bench)
+        // Warmup: generate 1 token
         let _ = executor.forward(1);
         executor.reset();
 
@@ -145,15 +203,20 @@ fn main() {
         // Calculate average and stdev
         let avg_tg = avg(&tg_times);
         let std_tg = stdev(&tg_times);
-
-        // t/s = tokens / (seconds)
         let tg_tps = args.n_gen as f64 / (avg_tg / 1000.0);
         let tg_tps_std =
             args.n_gen as f64 * (std_tg / 1000.0) / (avg_tg / 1000.0).powi(2);
 
         println!(
-            "| {} | CPU | {} | tg{} | {:.2} ± {:.2} |",
-            model_name, actual_threads, args.n_gen, tg_tps, tg_tps_std
+            "| {} | {:.0} MiB | {:.0} M | CPU | {} | {} | tg{} | {:.2} ± {:.2} |",
+            model_name,
+            model_size_mb,
+            n_params,
+            actual_threads,
+            args.kv_type,
+            args.n_gen,
+            tg_tps,
+            tg_tps_std
         );
     }
 

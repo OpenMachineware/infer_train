@@ -496,19 +496,6 @@ fn diagnose_model(model_path: &str, tokens: Vec<u32>, verbose: bool) {
         }
     }
 
-    // ====== Check 5: KV Cache ======
-    println!("\n--- Check 5: KV Cache ---");
-    let kv_size = executor.kv_cache_k[0].len();
-    println!("  KV cache size per layer: {}", kv_size);
-
-    // Check if KV cache has been populated
-    let kv_has_data = executor.kv_cache_k[0].iter().any(|&v| v != 0.0);
-    if kv_has_data {
-        println!("  Status: ✓ KV cache populated");
-    } else {
-        warnings.push("KV cache appears empty after forward".to_string());
-    }
-
     // ====== Summary ======
     println!("\n╔══════════════════════════════════════════╗");
     println!("║              Diagnosis Summary           ║");

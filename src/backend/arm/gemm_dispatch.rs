@@ -155,15 +155,14 @@ impl GemmRequest {
                 }
             }
 
-            // Q6_K: Standard GEMM is preferred due to better cache behavior
-            // Interleaved can be used for F32 input if weights are repacked
+            // Q6_K: Interleaved is faster for all input types
+            // Based on reference's ggml_gemv_q6_K_8x8_q8_K implementation
+            // which achieves good performance with NEON DOTPROD
             QuantType::Q6_K => {
-                match self.input_type {
-                    // F32 with repacked weights: can use interleaved
-                    InputType::F32 => self.weights_repacked,
-                    // Q8_0/Q8_K: standard is better
-                    _ => false,
-                }
+                matches!(
+                    self.input_type,
+                    InputType::Q8_K | InputType::Q8_0 | InputType::F32
+                )
             }
 
             // Q4_0/Q5_0 with Q8_0 input: interleaved is faster

@@ -8,8 +8,8 @@ use std::cell::RefCell;
 use crate::backend::arm::{
     activation::silu_f32_inplace,
     flash_attn::{
-        flash_attn_f16, flash_attn_f32, flash_attn_multihead_causal_tiled,
-        flash_attn_multihead_causal_tiled_f16, flash_attn_q8_0_optimized,
+        flash_attn_f16, flash_attn_multihead_causal_tiled_f16,
+        flash_attn_q8_0_optimized,
     },
     linear, quant, rms_norm,
     rope::rope_f32_inplace,
@@ -24,6 +24,7 @@ use crate::types::*;
 /// Repacked weight formats for interleaved GEMM
 #[cfg(target_arch = "aarch64")]
 #[derive(Clone)]
+#[allow(non_camel_case_types)]
 enum RepackedWeight {
     // Q8_K-based formats (256 elements per block)
     Q4_K(Vec<BlockQ4_Kx8>),
@@ -50,6 +51,7 @@ macro_rules! time_op {
 }
 
 #[cfg(not(feature = "profile"))]
+#[allow(unused_macros)]
 macro_rules! time_op {
     ($name:expr, $block:block) => {
         $block
@@ -1558,8 +1560,12 @@ impl ForwardExecutor {
             }
         }
 
-        // Flash attention
+        // Flash attention - sequential for decode (single token)
+        // Parallelizing across heads for single-token decode has too much overhead
+        // The thread spawn cost exceeds the compute benefit for memory-bound flash attention
         let mut attn_output = vec![0.0f32; n_heads * head_dim];
+
+        let scale = 1.0 / (head_dim as f32).sqrt();
 
         if self.kv_cache_type == KvCacheType::Q8_0 {
             for h in 0..n_heads {
@@ -1575,7 +1581,7 @@ impl ForwardExecutor {
                     self.seq_pos + 1,
                     head_dim,
                     &mut attn_output[h * head_dim..(h + 1) * head_dim],
-                    1.0 / (head_dim as f32).sqrt(),
+                    scale,
                 );
             }
         } else {
@@ -1584,7 +1590,6 @@ impl ForwardExecutor {
                 let kv_head_idx = h * n_kv_heads / n_heads;
                 let cache_offset = kv_head_idx * self.kv_capacity * head_dim;
 
-                // Direct F16 flash attention (avoids conversion overhead)
                 flash_attn_f16(
                     &q[h * head_dim..(h + 1) * head_dim],
                     &self.kv_cache_k[layer_idx][cache_offset
@@ -1595,7 +1600,7 @@ impl ForwardExecutor {
                     &mut attn_output[h * head_dim..(h + 1) * head_dim],
                     head_dim,
                     self.seq_pos + 1,
-                    1.0 / (head_dim as f32).sqrt(),
+                    scale,
                 );
             }
         }

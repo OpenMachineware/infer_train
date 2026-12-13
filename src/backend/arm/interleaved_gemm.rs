@@ -1,33 +1,15 @@
-// Interleaved GEMM kernels for Q4_K, Q5_K, Q6_K, IQ4_XS and IQ4_NL quantization formats
+// Interleaved GEMM kernels for Q4_K, Q5_K, Q6_K and IQ4_NL quantization formats
 // Uses 8-column interleaved weights and 4-row interleaved inputs
 
 #[cfg(target_arch = "aarch64")]
 use crate::types::fp16_to_fp32;
 use crate::types::{
-    BlockIQ4NLx4, BlockIQ4NLx8, BlockIQ4XSx8, BlockQ1_0x4, BlockQ2_Kx8,
-    BlockQ4_Kx8, BlockQ5_Kx8, BlockQ6_Kx8, BlockQ8_0x4, BlockQ8_Kx4, QK_K,
+    BlockIQ4NLx4, BlockIQ4NLx8, BlockQ1_0x4, BlockQ2_Kx8, BlockQ4_Kx8,
+    BlockQ5_Kx8, BlockQ6_Kx8, BlockQ8_0x4, BlockQ8_Kx4, QK_K,
 };
 
 #[cfg(target_arch = "aarch64")]
 use std::arch::aarch64::*;
-
-/// Load 4 fp16 values and convert to float32x4_t using NEON fcvtl instruction
-#[cfg(target_arch = "aarch64")]
-#[inline(always)]
-unsafe fn vld1q_f16_to_f32(ptr: *const u16) -> float32x4_t {
-    // Load 4 fp16 values (8 bytes) as uint8x8_t, then convert to float32x4_t
-    let data = vld1_u8(ptr as *const u8);
-    let f16_vec = vreinterpret_u16_u8(data);
-    // Use inline asm for fcvtl which converts 4xf16 to 4xf32
-    let result: float32x4_t;
-    std::arch::asm!(
-        "fcvtl {result:v}.4s, {f16:v}.4h",
-        f16 = in(vreg) f16_vec,
-        result = out(vreg) result,
-        options(nomem, preserves_flags)
-    );
-    result
-}
 
 /// Decode BlockQ5_Kx8 scales and mins (follows reference's decode_q_Kx8_6bit_scales)
 #[cfg(target_arch = "aarch64")]
@@ -1386,7 +1368,8 @@ pub fn gemm_q6_k_x8_q8_k_x4(
 }
 
 // ============================================================================
-// IQ4_XS Interleaved GEMM (prefill path)
+// IQ4_XS Interleaved GEMM (prefill path) - DISABLED
+// BlockIQ4XSx8 type not available, use standard GEMM instead
 // ============================================================================
 
 /// Non-linear quantization lookup table for IQ4 formats
@@ -1394,6 +1377,7 @@ pub fn gemm_q6_k_x8_q8_k_x4(
 const KVALUES_IQ4NL_I8: [i8; 16] =
     [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113];
 
+/*
 /// Work parameters for IQ4_XS interleaved GEMM
 #[cfg(target_arch = "aarch64")]
 #[repr(C)]
@@ -1576,6 +1560,7 @@ unsafe fn gemm_iq4_xs_work_fn(task_idx: usize, _tid: usize, data: *const u8) {
         }
     }
 }
+*/
 
 // ============================================================================
 // Interleaved Input Quantization (4 rows -> BlockQ8_Kx4)
@@ -1660,9 +1645,11 @@ pub fn quantize_rows_to_q8_kx4(rows: [&[f32]; 4], output: &mut [BlockQ8_Kx4]) {
 }
 
 // ============================================================================
-// IQ4_XS Interleaved GEMM (prefill path)
+// IQ4_XS Interleaved GEMM (prefill path) - DISABLED
+// BlockIQ4XSx8 type not available, use standard GEMM instead
 // ============================================================================
 
+/*
 /// Interleaved GEMM for IQ4_XS weights with BlockQ8_Kx4 input (prefill path)
 /// Processes 4 tokens x 8 columns at once for cache efficiency
 #[cfg(target_arch = "aarch64")]
@@ -1712,6 +1699,7 @@ pub fn gemm_iq4_xs_x8_q8_k_x4(
 ) {
     unimplemented!("Interleaved GEMM requires aarch64 with DOTPROD");
 }
+*/
 
 // ============================================================================
 // IQ4_NL Interleaved GEMM (prefill path, uses Q8_0 input)
@@ -3683,12 +3671,33 @@ unsafe fn gemm_q4_k_8x4_work_fn(task_idx: usize, _tid: usize, data: *const u8) {
         let q4 = &*weight_ptr.add(b);
         let q8 = &*input_ptr.add(b);
 
-        // Load scales and mins using vectorized fp16->f32 conversion
-        let q4_d_0123 = vld1q_f16_to_f32(q4.d.as_ptr());
-        let q4_d_4567 = vld1q_f16_to_f32(q4.d.as_ptr().add(4));
+        // Load scales and mins using fp16_to_fp32 (avoiding unstable f16 intrinsics)
+        let d_arr: [f32; 8] = [
+            fp16_to_fp32(q4.d[0]),
+            fp16_to_fp32(q4.d[1]),
+            fp16_to_fp32(q4.d[2]),
+            fp16_to_fp32(q4.d[3]),
+            fp16_to_fp32(q4.d[4]),
+            fp16_to_fp32(q4.d[5]),
+            fp16_to_fp32(q4.d[6]),
+            fp16_to_fp32(q4.d[7]),
+        ];
+        let dmin_arr: [f32; 8] = [
+            fp16_to_fp32(q4.dmin[0]),
+            fp16_to_fp32(q4.dmin[1]),
+            fp16_to_fp32(q4.dmin[2]),
+            fp16_to_fp32(q4.dmin[3]),
+            fp16_to_fp32(q4.dmin[4]),
+            fp16_to_fp32(q4.dmin[5]),
+            fp16_to_fp32(q4.dmin[6]),
+            fp16_to_fp32(q4.dmin[7]),
+        ];
+
+        let q4_d_0123 = vld1q_f32(d_arr.as_ptr());
+        let q4_d_4567 = vld1q_f32(d_arr.as_ptr().add(4));
         let q8_d_0123 = vld1q_f32(q8.d.as_ptr());
-        let q4_dmin_0123 = vld1q_f16_to_f32(q4.dmin.as_ptr());
-        let q4_dmin_4567 = vld1q_f16_to_f32(q4.dmin.as_ptr().add(4));
+        let q4_dmin_0123 = vld1q_f32(dmin_arr.as_ptr());
+        let q4_dmin_4567 = vld1q_f32(dmin_arr.as_ptr().add(4));
 
         // Precompute scale and min multipliers for each row (unrolled to use const lane)
         let sbd_scale_0123: [float32x4_t; Q8_BLOCKLEN] = [
@@ -4399,12 +4408,32 @@ unsafe fn gemm_q5_k_8x4_work_fn_chunked(
             let q5 = &*weight_ptr.add(b);
             let q8 = &*input_ptr.add(b);
 
-            // Load scales and mins using vectorized fp16->f32 conversion
-            let q5_d_0123 = vld1q_f16_to_f32(q5.d.as_ptr());
-            let q5_d_4567 = vld1q_f16_to_f32(q5.d.as_ptr().add(4));
+            let d_arr: [f32; 8] = [
+                fp16_to_fp32(q5.d[0]),
+                fp16_to_fp32(q5.d[1]),
+                fp16_to_fp32(q5.d[2]),
+                fp16_to_fp32(q5.d[3]),
+                fp16_to_fp32(q5.d[4]),
+                fp16_to_fp32(q5.d[5]),
+                fp16_to_fp32(q5.d[6]),
+                fp16_to_fp32(q5.d[7]),
+            ];
+            let dmin_arr: [f32; 8] = [
+                fp16_to_fp32(q5.dmin[0]),
+                fp16_to_fp32(q5.dmin[1]),
+                fp16_to_fp32(q5.dmin[2]),
+                fp16_to_fp32(q5.dmin[3]),
+                fp16_to_fp32(q5.dmin[4]),
+                fp16_to_fp32(q5.dmin[5]),
+                fp16_to_fp32(q5.dmin[6]),
+                fp16_to_fp32(q5.dmin[7]),
+            ];
+
+            let q5_d_0123 = vld1q_f32(d_arr.as_ptr());
+            let q5_d_4567 = vld1q_f32(d_arr.as_ptr().add(4));
             let q8_d_0123 = vld1q_f32(q8.d.as_ptr());
-            let q5_dmin_0123 = vld1q_f16_to_f32(q5.dmin.as_ptr());
-            let q5_dmin_4567 = vld1q_f16_to_f32(q5.dmin.as_ptr().add(4));
+            let q5_dmin_0123 = vld1q_f32(dmin_arr.as_ptr());
+            let q5_dmin_4567 = vld1q_f32(dmin_arr.as_ptr().add(4));
 
             let sbd_scale_0123: [float32x4_t; Q8_BLOCKLEN] = [
                 vmulq_laneq_f32(q5_d_0123, q8_d_0123, 0),
@@ -5559,10 +5588,20 @@ unsafe fn gemm_q6_k_8x4_work_fn_chunked(
             let q6 = &*weight_ptr.add(b);
             let q8 = &*input_ptr.add(b);
 
-            // Load d values using vectorized fp16->f32 conversion
-            let q6_d_0123 = vld1q_f16_to_f32(q6.d.as_ptr());
-            let q6_d_4567 = vld1q_f16_to_f32(q6.d.as_ptr().add(4));
-            let q8_d_0123 = vld1q_f32(q8.d.as_ptr());
+            // Load d values
+            let d_vals: [f32; 8] = [
+                fp16_to_fp32(q6.d[0]),
+                fp16_to_fp32(q6.d[1]),
+                fp16_to_fp32(q6.d[2]),
+                fp16_to_fp32(q6.d[3]),
+                fp16_to_fp32(q6.d[4]),
+                fp16_to_fp32(q6.d[5]),
+                fp16_to_fp32(q6.d[6]),
+                fp16_to_fp32(q6.d[7]),
+            ];
+            let q6_d_0123: float32x4_t = vld1q_f32(d_vals.as_ptr());
+            let q6_d_4567: float32x4_t = vld1q_f32(d_vals.as_ptr().add(4));
+            let q8_d_0123: float32x4_t = vld1q_f32(q8.d.as_ptr());
 
             // Compute scales with d multiplication
             let sbd_scale_0123: [float32x4_t; 4] = [

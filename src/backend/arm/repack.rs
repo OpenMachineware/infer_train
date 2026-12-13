@@ -7,10 +7,9 @@
 // Benefit: GEMM reads 8 columns of weights at once, computes 8 columns of output, 8x weight reuse
 
 use crate::types::{
-    BlockIQ4NL, BlockIQ4NLx4, BlockIQ4NLx8, BlockIQ4XS, BlockIQ4XSx8,
-    BlockQ4_0, BlockQ4_0x4, BlockQ4_K, BlockQ4_Kx8, BlockQ5_K, BlockQ5_Kx8,
-    BlockQ6_K, BlockQ6_Kx8, BlockQ8_0, BlockQ8_0x4, BlockQ8_K, BlockQ8_Kx4,
-    QK_K, QK4_NL,
+    BlockIQ4NL, BlockIQ4NLx4, BlockIQ4NLx8, BlockQ4_0, BlockQ4_0x4, BlockQ4_K,
+    BlockQ4_Kx8, BlockQ5_K, BlockQ5_Kx8, BlockQ6_K, BlockQ6_Kx8, BlockQ8_0,
+    BlockQ8_0x4, BlockQ8_K, BlockQ8_Kx4, QK_K, QK4_NL,
 };
 
 /// Convert 8 BlockQ5_K to 1 BlockQ5_Kx8
@@ -735,100 +734,6 @@ pub fn repack_input_q8_0(
 
 // ============================================================================
 // IQ4_XS Interleaved Format (256 elements per block, 4-bit nonlinear quantization)
-// ============================================================================
-
-/// Convert 8 BlockIQ4XS to 1 BlockIQ4XSx8
-///
-/// IQ4_XS uses 256 elements per block with 4-bit nonlinear quantization.
-/// BlockIQ4XSx8 interleaves 8 blocks for SIMD efficiency.
-#[inline]
-pub fn repack_iq4_xs_to_x8(input: &[BlockIQ4XS; 8]) -> BlockIQ4XSx8 {
-    let mut out = BlockIQ4XSx8 {
-        d: [0u16; 8],
-        scales_h: [0u16; 8],
-        scales_l: [0u8; 32],
-        qs: [0u8; 1024],
-    };
-
-    // Copy d and scales_h
-    for i in 0..8 {
-        out.d[i] = input[i].d;
-        out.scales_h[i] = input[i].scales_h;
-    }
-
-    // Interleave scales_l (4 bytes per block, 8 blocks -> 32 bytes)
-    // scales_l layout: scales_l[block_idx * 4 + subblock]
-    for i in 0..4 {
-        for j in 0..8 {
-            out.scales_l[j * 4 + i] = input[j].scales_l[i];
-        }
-    }
-
-    // Interleave qs (128 bytes per block, 8 blocks -> 1024 bytes)
-    // Layout expected by GEMM: qs[col * 128 + subblock * 32 + chunk * 4 + i]
-    // where col=0..7, subblock=0..3, chunk=0..7, i=0..3
-    const QK_XS: usize = 256;
-    const BYTES_PER_BLOCK: usize = QK_XS / 2; // 128 bytes
-
-    for col in 0..8 {
-        for subblock in 0..4 {
-            for chunk in 0..8 {
-                for i in 0..4 {
-                    // Source: block col, subblock subblock, position chunk*4+i
-                    // In BlockIQ4XS, each subblock has 32 bytes, interleaved by chunk of 4
-                    let src_offset = subblock * 32 + chunk * 4 + i;
-                    // Destination: col * 128 + subblock * 32 + chunk * 4 + i
-                    let dst_offset =
-                        col * BYTES_PER_BLOCK + subblock * 32 + chunk * 4 + i;
-                    out.qs[dst_offset] = input[col].qs[src_offset];
-                }
-            }
-        }
-    }
-
-    out
-}
-
-/// Convert weight matrix to interleaved format (IQ4_XS)
-///
-/// Parameters:
-/// - weight: Original weight data, each row contains several BlockIQ4XS
-/// - out_features: Output feature count (rows)
-/// - in_features: Input feature count (columns)
-///
-/// Returns:
-/// - Interleaved weight data
-///
-/// Note: out_features must be a multiple of 8
-pub fn repack_weight_iq4_xs(
-    weight: &[BlockIQ4XS],
-    out_features: usize,
-    in_features: usize,
-) -> Vec<BlockIQ4XSx8> {
-    let nb = in_features / QK_K;
-    assert!(out_features % 8 == 0, "out_features must be multiple of 8");
-    assert!(nb > 0, "in_features must be multiple of QK_K");
-
-    let n_interleaved = out_features / 8;
-    let mut result = Vec::with_capacity(n_interleaved * nb);
-
-    for row_group in 0..n_interleaved {
-        let row_start = row_group * 8;
-
-        for k_block in 0..nb {
-            let mut input_blocks: [BlockIQ4XS; 8] =
-                unsafe { std::mem::zeroed() };
-            for i in 0..8 {
-                let row_idx = row_start + i;
-                input_blocks[i] = weight[row_idx * nb + k_block];
-            }
-            result.push(repack_iq4_xs_to_x8(&input_blocks));
-        }
-    }
-
-    result
-}
-
 // ============================================================================
 // IQ4_NL Interleaved Format (32 elements per block, 4-bit nonlinear quantization)
 // ============================================================================

@@ -62,6 +62,8 @@ pub unsafe fn gemv_q4_k_work_fn(chunk: usize, _tid: usize, data: *const u8) {
 }
 
 /// Work function for Q5_K GEMV
+/// Note: Uses simple vec_dot for per-row work stealing
+/// For better decode performance, use K-extent GEMV directly
 pub unsafe fn gemv_q5_k_work_fn(chunk: usize, _tid: usize, data: *const u8) {
     let work = &*(data as *const GemvQ5KWork);
     let weights = work.weights;

@@ -130,30 +130,6 @@ name = "test_all_interleaved_gemm"
 path = "tests/test_all_interleaved_gemm.rs"
 
 [[bin]]
-name = "debug_iq4_xs"
-path = "tests/debug_iq4_xs.rs"
-
-[[bin]]
-name = "debug_iq4_xs2"
-path = "tests/debug_iq4_xs2.rs"
-
-[[bin]]
-name = "debug_iq4_xs3"
-path = "tests/debug_iq4_xs3.rs"
-
-[[bin]]
-name = "debug_iq4_xs4"
-path = "tests/debug_iq4_xs4.rs"
-
-[[bin]]
-name = "debug_iq4_xs5"
-path = "tests/debug_iq4_xs5.rs"
-
-[[bin]]
-name = "debug_iq4_xs6"
-path = "tests/debug_iq4_xs6.rs"
-
-[[bin]]
 name = "check_weights"
 path = "tests/check_weights.rs"
 
@@ -190,6 +166,10 @@ path = "tests/check_q6k_bytes.rs"
 [[bin]]
 name = "prefill_bench"
 path = "tools/prefill_bench.rs"
+
+[[bin]]
+name = "prefill_timing"
+path = "tools/prefill_timing.rs"
 
 [[bin]]
 name = "infer-train-bench"
@@ -327,14 +307,6 @@ path = "tools/down_proj_bench.rs"
 [[bin]]
 name = "gemm_scale"
 path = "tools/gemm_scale.rs"
-
-[[bin]]
-name = "gemm_iq4_xs"
-path = "tools/gemm_iq4_xs.rs"
-
-[[bin]]
-name = "iq4_xs_interleaved_vs_standard"
-path = "tools/iq4_xs_interleaved_vs_standard.rs"
 
 [[bin]]
 name = "q6k_vecdot_bench"
@@ -516,9 +488,78 @@ name = "interleaved_gemv_bench"
 path = "tools/interleaved_gemv_bench.rs"
 
 [[bin]]
-name = "bench_all"
-path = "tools/bench_all.rs"
-
-[[bin]]
 name = "q6k_perf_test"
 path = "tools/q6k_perf_test.rs"
+
+[[bin]]
+name = "prefill_perf_analysis"
+path = "tools/prefill_perf_analysis.rs"
+
+[[bin]]
+name = "flash_attn_bench"
+path = "tools/flash_attn_bench.rs"
+
+[[bin]]
+name = "flash_attn_f16_compare"
+path = "tools/flash_attn_f16_compare.rs"
+
+[[bin]]
+name = "debug_q6k_gemm"
+path = "tests/debug_q6k_gemm.rs"
+
+[[bin]]
+name = "check_down_proj"
+path = "/tmp/check_down_proj.rs"
+
+
+
+
+[[bin]]
+name = "test_flash_gemm"
+path = "tools/test_flash_gemm.rs"
+
+[[bin]]
+name = "test_conversion_overhead"
+path = "tools/test_conversion_overhead.rs"
+
+[[bin]]
+name = "gemm_input_repack_bench"
+path = "tools/gemm_input_repack_bench.rs"
+
+[[bin]]
+name = "gemm_perf_compare"
+path = "tools/gemm_perf_compare.rs"
+
+[[bin]]
+name = "gemm_layer_timing"
+path = "tools/gemm_layer_timing.rs"
+[[bin]]
+name = "gemm_overhead_test"
+path = "tools/gemm_overhead_test.rs"
+[[bin]]
+name = "analyze_chunk_pattern"
+path = "tools/analyze_chunk_pattern.rs"
+
+[[bin]]
+name = "thread_overhead_test"
+path = "tools/thread_overhead_test.rs"
+
+[[bin]]
+name = "gemm_thread_scaling"
+path = "tools/gemm_thread_scaling.rs"
+
+[[bin]]
+name = "thread_trace_test"
+path = "tools/thread_trace_test.rs"
+
+[[bin]]
+name = "gemm_bandwidth_analysis"
+path = "tools/gemm_bandwidth_analysis.rs"
+
+[[bin]]
+name = "cache_behavior_analysis"
+path = "tools/cache_behavior_analysis.rs"
+
+[[bin]]
+name = "chunk_size_test"
+path = "tools/chunk_size_test.rs"

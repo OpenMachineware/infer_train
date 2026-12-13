@@ -2,7 +2,7 @@
 // Compare interleaved GEMM against sequential GEMM
 
 use infer_train::backend::arm::interleaved_gemm::{
-    gemm_q4_k_x8_q8_k_x4, gemm_q5_k_x8_q8_k_x4, gemm_q6_k_8x4_q8_k_x4,
+    gemm_q4_k_x8_q8_k_x4, gemm_q5_k_x8_q8_k_x4, gemm_q6_k_x8_q8_k_x4,
 };
 use infer_train::backend::arm::repack::{
     repack_input_q8_k, repack_weight_q4_k, repack_weight_q5_k,
@@ -404,7 +404,7 @@ fn test_q6_k_interleaved_gemm() {
 
     let mut result: Vec<f32> = vec![0.0; n_tokens * out_features];
     unsafe {
-        gemm_q6_k_8x4_q8_k_x4(
+        gemm_q6_k_x8_q8_k_x4(
             &interleaved_weights,
             &input_interleaved,
             &mut result,

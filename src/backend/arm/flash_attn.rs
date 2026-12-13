@@ -3439,6 +3439,7 @@ fn flash_attn_causal_tiled_direct_f16(
                         // Online softmax update
                         let m_old = M[iq];
                         if kq > m_old {
+                            // New maximum found - scale existing accumulator
                             M[iq] = kq;
                             let m_scale = (m_old - kq).exp();
                             S[iq] = S[iq] * m_scale + 1.0;
@@ -3446,6 +3447,48 @@ fn flash_attn_causal_tiled_direct_f16(
                             // Scale existing VKQ
                             for j in 0..head_dim {
                                 VKQ[iq][j] *= m_scale;
+                            }
+
+                            // Add current V contribution (weight = 1.0 for new max)
+                            let mut j = 0;
+                            while j < np {
+                                let vv0 = vld1q_f16_to_f32(v_ptr.add(j));
+                                let out0 = vld1q_f32(VKQ[iq].as_ptr().add(j));
+                                vst1q_f32(
+                                    VKQ[iq].as_mut_ptr().add(j),
+                                    vaddq_f32(out0, vv0),
+                                );
+
+                                let vv1 = vld1q_f16_to_f32(v_ptr.add(j + 4));
+                                let out1 =
+                                    vld1q_f32(VKQ[iq].as_ptr().add(j + 4));
+                                vst1q_f32(
+                                    VKQ[iq].as_mut_ptr().add(j + 4),
+                                    vaddq_f32(out1, vv1),
+                                );
+
+                                let vv2 = vld1q_f16_to_f32(v_ptr.add(j + 8));
+                                let out2 =
+                                    vld1q_f32(VKQ[iq].as_ptr().add(j + 8));
+                                vst1q_f32(
+                                    VKQ[iq].as_mut_ptr().add(j + 8),
+                                    vaddq_f32(out2, vv2),
+                                );
+
+                                let vv3 = vld1q_f16_to_f32(v_ptr.add(j + 12));
+                                let out3 =
+                                    vld1q_f32(VKQ[iq].as_ptr().add(j + 12));
+                                vst1q_f32(
+                                    VKQ[iq].as_mut_ptr().add(j + 12),
+                                    vaddq_f32(out3, vv3),
+                                );
+                                j += 16;
+                            }
+                            // Tail
+                            while j < head_dim {
+                                let v_val = (*v_ptr.add(j)).to_f32();
+                                VKQ[iq][j] += v_val;
+                                j += 1;
                             }
                         } else {
                             let k_vs = (kq - M[iq]).exp();

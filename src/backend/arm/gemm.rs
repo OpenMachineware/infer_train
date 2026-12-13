@@ -13,8 +13,8 @@ use crate::types::{
 
 use super::vec_dot::{
     has_mmla, vec_dot_iq4_nl_q8_0, vec_dot_iq4_xs_q8_k, vec_dot_q4_0_q8_0,
-    vec_dot_q4_k_q8_k, vec_dot_q4_k_q8_k_2rows, vec_dot_q4_k_q8_k_2rows_1input,
-    vec_dot_q5_k_q8_k, vec_dot_q5_k_q8_k_2rows_1input, vec_dot_q6_k_q8_k,
+    vec_dot_q4_k_q8_k, vec_dot_q4_k_q8_k_2rows_1input, vec_dot_q5_k_q8_k,
+    vec_dot_q5_k_q8_k_2rows_1input, vec_dot_q6_k_q8_k,
     vec_dot_q6_k_q8_k_2rows_1input, vec_dot_q6_k_q8_k_2rows_1input_mmla,
 };
 

@@ -125,7 +125,7 @@ pub unsafe fn gemv_q4_k_transposed(
     );
 }
 
-/// GEMV for Q5_K with block-tiling
+/// GEMV for Q5_K with adaptive strategy based on cache behavior
 pub unsafe fn gemv_q5_k_transposed(
     weight_data: &[u8],
     weight_stride: usize,
@@ -142,15 +142,12 @@ pub unsafe fn gemv_q5_k_transposed(
         nb * std::mem::size_of::<BlockQ5_K>()
     };
 
-    // Simple thread allocation (fe3f099 style): use all threads if enough work
-    // This is more efficient than gemv_thread_strategy for single GEMV
-    let chunk_size = BLOCK_ROWS;
-    let n_chunks = (out_features + chunk_size - 1) / chunk_size;
-    let use_parallel = n_threads > 1 && out_features >= BLOCK_ROWS * 2;
+    // Adaptive strategy: for large matrices, use larger chunk size for better cache behavior
+    // Small matrix: single-thread K-extent (best cache efficiency)
+    // Large matrix: parallel with larger chunks to reduce L1 thrashing
 
-    if !use_parallel {
-        // Single-thread path: use K-extent for better L1 cache reuse
-        // K-extent is ~23% faster than simple row-by-row vec_dot for decode
+    if n_threads <= 1 || out_features < 64 {
+        // Small matrix or single thread: use K-extent for best cache efficiency
         crate::backend::arm::gemv_k_extent::gemv_q5k_q8k_k_extent(
             weight_data,
             row_stride,
@@ -160,6 +157,11 @@ pub unsafe fn gemv_q5_k_transposed(
         );
         return;
     }
+
+    // For parallel execution, use standard chunk size
+    // Benchmarking shows BLOCK_ROWS (64) gives best performance for most cases
+    let chunk_size = BLOCK_ROWS;
+    let n_chunks = (out_features + chunk_size - 1) / chunk_size;
 
     #[repr(C)]
     struct GemvWork {

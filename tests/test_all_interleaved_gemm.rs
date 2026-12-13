@@ -1,20 +1,20 @@
 // Test all interleaved GEMM formats for correctness
 use infer_train::backend::arm::interleaved_gemm::{
-    gemm_iq4_nl_4x4_q8_0, gemm_iq4_xs_x8_q8_k_x4, gemm_q4_0_4x4_q8_0,
-    gemm_q4_k_x8_q8_k_x4, gemm_q5_k_x8_q8_k_x4, gemm_q6_k_x8_q8_k_x4,
+    gemm_iq4_nl_4x4_q8_0, gemm_q4_0_4x4_q8_0, gemm_q4_k_x8_q8_k_x4,
+    gemm_q5_k_x8_q8_k_x4, gemm_q6_k_x8_q8_k_x4,
 };
 use infer_train::backend::arm::repack::{
     repack_input_q8_0, repack_input_q8_k, repack_weight_iq4_nl,
-    repack_weight_iq4_xs, repack_weight_q4_0, repack_weight_q4_k,
-    repack_weight_q5_k, repack_weight_q6_k,
+    repack_weight_q4_0, repack_weight_q4_k, repack_weight_q5_k,
+    repack_weight_q6_k,
 };
 use infer_train::backend::arm::vec_dot::{
-    vec_dot_iq4_nl_q8_0, vec_dot_iq4_xs_q8_k, vec_dot_q4_0_q8_0,
-    vec_dot_q4_k_q8_k, vec_dot_q5_k_q8_k, vec_dot_q6_k_q8_k,
+    vec_dot_iq4_nl_q8_0, vec_dot_q4_0_q8_0, vec_dot_q4_k_q8_k,
+    vec_dot_q5_k_q8_k, vec_dot_q6_k_q8_k,
 };
 use infer_train::types::{
-    BlockIQ4NL, BlockIQ4XS, BlockQ4_0, BlockQ4_K, BlockQ5_K, BlockQ6_K,
-    BlockQ8_0, BlockQ8_K, QK_K,
+    BlockIQ4NL, BlockQ4_0, BlockQ4_K, BlockQ5_K, BlockQ6_K, BlockQ8_0,
+    BlockQ8_K, QK_K,
 };
 
 fn fill_q8_k_random(block: &mut BlockQ8_K, seed: u32) {
@@ -279,11 +279,14 @@ fn test_q6_k_interleaved_gemm() {
     let n_tokens = 8;
     let nb = in_features / QK_K;
 
+    // Create weight matrix: out_features rows, each with nb blocks
     let mut weights: Vec<BlockQ6_K> = Vec::new();
     for row in 0..out_features {
-        let mut block = unsafe { std::mem::zeroed() };
-        fill_q6_k_random(&mut block, (row * 1000 + 42) as u32);
-        weights.push(block);
+        for b in 0..nb {
+            let mut block = unsafe { std::mem::zeroed() };
+            fill_q6_k_random(&mut block, (row * 1000 + b * 100 + 42) as u32);
+            weights.push(block);
+        }
     }
 
     let mut input: Vec<BlockQ8_K> = Vec::new();
@@ -299,7 +302,8 @@ fn test_q6_k_interleaved_gemm() {
     for token in 0..n_tokens {
         let token_input = &input[token * nb..(token + 1) * nb];
         for row in 0..out_features {
-            let row_weights: Vec<BlockQ6_K> = vec![weights[row]];
+            let row_weights: Vec<BlockQ6_K> =
+                weights[row * nb..(row + 1) * nb].to_vec();
             expected[token * out_features + row] =
                 vec_dot_q6_k_q8_k(&row_weights, token_input);
         }
@@ -308,6 +312,14 @@ fn test_q6_k_interleaved_gemm() {
     let interleaved_weights =
         repack_weight_q6_k(&weights, out_features, in_features);
     let input_interleaved = repack_input_q8_k(&input, n_tokens, in_features);
+
+    // Debug: print some values
+    println!("First weight block d: {:?}", half::f16::from_bits(weights[0].d));
+    println!("First weight block ql[0..4]: {:?}", &weights[0].ql[0..4]);
+    println!("First weight block scales[0..4]: {:?}", &weights[0].scales[0..4]);
+    println!("First input block d: {}", input[0].d);
+    println!("First input block qs[0..4]: {:?}", &input[0].qs[0..4]);
+    println!("Expected[0]: {}", expected[0]);
 
     let mut result: Vec<f32> = vec![0.0; n_tokens * out_features];
     unsafe {
@@ -321,6 +333,8 @@ fn test_q6_k_interleaved_gemm() {
             1,
         );
     }
+
+    println!("Result[0]: {}", result[0]);
 
     let mut max_error = 0.0f32;
     for token in 0..n_tokens {
@@ -463,116 +477,7 @@ fn main() {
     test_q5_k_interleaved_gemm();
     test_q6_k_interleaved_gemm();
     test_q4_0_interleaved_gemm();
-    test_iq4_xs_interleaved_gemm();
     test_iq4_nl_interleaved_gemm();
-}
-
-// ============================================================================
-// IQ4_XS Tests (256 elements per block, 4-bit nonlinear quantization)
-// ============================================================================
-
-fn fill_iq4_xs_random(block: &mut BlockIQ4XS, seed: u32) {
-    let mut rng = seed;
-    let next = |rng: &mut u32| {
-        *rng = rng.wrapping_mul(1103515245).wrapping_add(12345);
-        (*rng >> 16) as u8
-    };
-
-    // Random scale
-    block.d =
-        half::f16::to_bits(half::f16::from_f32(0.5 + (seed % 10) as f32 * 0.1));
-
-    // Random scales_h and scales_l
-    block.scales_h = (next(&mut rng) as u16) | ((next(&mut rng) as u16) << 8);
-    for i in 0..4 {
-        block.scales_l[i] = next(&mut rng);
-    }
-
-    // Random qs (4-bit values)
-    for i in 0..128 {
-        block.qs[i] = next(&mut rng);
-    }
-}
-
-fn test_iq4_xs_interleaved_gemm() {
-    println!("\n=== IQ4_XS Interleaved GEMM Test ===\n");
-
-    let in_features = 256;
-    let out_features = 16; // Must be multiple of 8 for interleaved
-    let n_tokens = 8; // Must be multiple of 4 for interleaved
-
-    let nb = in_features / QK_K;
-
-    // Create weight matrix
-    let mut weights: Vec<BlockIQ4XS> = Vec::new();
-    for row in 0..out_features {
-        let mut block = unsafe { std::mem::zeroed() };
-        fill_iq4_xs_random(&mut block, (row * 1000 + 42) as u32);
-        weights.push(block);
-    }
-
-    // Create input matrix (using Q8_K)
-    let mut input: Vec<BlockQ8_K> = Vec::new();
-    for token in 0..n_tokens {
-        for _ in 0..nb {
-            let mut block = unsafe { std::mem::zeroed() };
-            fill_q8_k_random(&mut block, (token * 1000 + 123) as u32);
-            input.push(block);
-        }
-    }
-
-    // Compute expected results using vec_dot
-    let mut expected: Vec<f32> = vec![0.0; n_tokens * out_features];
-    for token in 0..n_tokens {
-        let token_input = &input[token * nb..(token + 1) * nb];
-        for row in 0..out_features {
-            let row_weights: Vec<BlockIQ4XS> = vec![weights[row]];
-            expected[token * out_features + row] =
-                vec_dot_iq4_xs_q8_k(&row_weights, token_input);
-        }
-    }
-
-    // Repack and compute
-    let interleaved_weights =
-        repack_weight_iq4_xs(&weights, out_features, in_features);
-    let input_interleaved = repack_input_q8_k(&input, n_tokens, in_features);
-
-    let mut result: Vec<f32> = vec![0.0; n_tokens * out_features];
-    unsafe {
-        gemm_iq4_xs_x8_q8_k_x4(
-            &interleaved_weights,
-            &input_interleaved,
-            &mut result,
-            out_features,
-            in_features,
-            n_tokens,
-            1,
-        );
-    }
-
-    // Verify (use relative error for IQ4_XS since values can be large)
-    let mut max_error = 0.0f32;
-    let mut max_rel_error = 0.0f32;
-    for token in 0..n_tokens {
-        for row in 0..out_features {
-            let exp = expected[token * out_features + row];
-            let got = result[token * out_features + row];
-            let error = (exp - got).abs();
-            max_error = max_error.max(error);
-            if exp.abs() > 1.0 {
-                let rel_error = error / exp.abs();
-                max_rel_error = max_rel_error.max(rel_error);
-            }
-        }
-    }
-
-    println!("Max absolute error: {:.6}", max_error);
-    println!("Max relative error: {:.4}%", max_rel_error * 100.0);
-    if max_rel_error < 0.001 {
-        println!("✓ IQ4_XS interleaved GEMM test passed!");
-    } else {
-        println!("✗ IQ4_XS interleaved GEMM test failed!");
-    }
 }
 
 // ============================================================================

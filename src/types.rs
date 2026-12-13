@@ -205,17 +205,6 @@ pub struct BlockQ8_0x4 {
     pub qs: [i8; 128], // 4 blocks * 32 elements (128 bytes)
 }
 
-/// Repacked IQ4_XS: 8 blocks interleaved
-/// Size: 16 + 16 + 32 + 1024 = 1088 bytes (8 * 136)
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-pub struct BlockIQ4XSx8 {
-    pub d: [u16; 8],        // 8 scales (16 bytes)
-    pub scales_h: [u16; 8], // High bits (16 bytes)
-    pub scales_l: [u8; 32], // Low bits (32 bytes)
-    pub qs: [u8; 1024],     // 8 blocks * 128 bytes (1024 bytes)
-}
-
 /// Repacked IQ4_NL: 8 blocks interleaved
 /// Size: 16 + 128 = 144 bytes (8 * 18)
 /// QK4_NL = 32 elements per block, 4 bits each = 16 bytes qs
@@ -336,6 +325,27 @@ impl TryFrom<i32> for QuantType {
             32 => Ok(QuantType::Q4_0_4_8),
             33 => Ok(QuantType::Q4_0_8_8),
             _ => Err(format!("Unknown quant type: {}", value)),
+        }
+    }
+}
+
+/// KV cache storage type
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KvCacheType {
+    /// F16 format (default, 2 bytes per element)
+    #[default]
+    F16,
+    /// Q8_0 format (1 byte per element + scale, ~50% memory savings)
+    Q8_0,
+}
+
+impl KvCacheType {
+    /// Parse from string (for command line)
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s.to_lowercase().as_str() {
+            "f16" | "f16" => Some(KvCacheType::F16),
+            "q8_0" | "q8" => Some(KvCacheType::Q8_0),
+            _ => None,
         }
     }
 }

@@ -7,7 +7,7 @@
 use crate::types::{BlockQ4_K, BlockQ5_K, BlockQ6_K, BlockQ8_K, QK_K};
 use std::alloc::{Layout, alloc, dealloc};
 
-/// Tile dimensions matching 参考实现's tiled implementation
+/// Tile dimensions
 pub const TILE_K: usize = 256; // K dimension tile (one QK_K block)
 pub const TILE_ROWS: usize = 256; // Max rows in accumulator window
 pub const MICRO: usize = 16; // Microtile edge

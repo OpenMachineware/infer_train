@@ -51,7 +51,7 @@ fn main() {
         for (name, op) in ops.iter() {
             let total_us = op.count as u64 * op.avg_us() as u64;
             let pct = total_us as f64 / total_time as f64 * 100.0;
-            if pct > 1.0 {
+            if pct > 0.1 {
                 println!(
                     "  {}: count={}, avg={:.1}us, total={}ms ({:.1}%)",
                     name,

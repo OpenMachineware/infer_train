@@ -5,6 +5,7 @@ use clap::{Parser, Subcommand};
 use infer_train::inference::{ForwardExecutor, SimpleModel};
 use infer_train::model::GgufFile;
 use infer_train::tokenizer::{ChatMessage, ChatTemplate, create_tokenizer};
+use infer_train::types::KvCacheType;
 use std::io::{self, Write};
 
 #[derive(Parser, Debug)]
@@ -38,6 +39,10 @@ enum Commands {
         /// Temperature for sampling
         #[arg(short, long, default_value = "0.7")]
         temperature: f32,
+
+        /// KV cache type: f16 (default) or q8_0
+        #[arg(long, default_value = "f16")]
+        kv_type: String,
 
         /// Show tensor summary
         #[arg(long)]
@@ -73,6 +78,7 @@ fn run() -> Result<(), String> {
             system,
             max_tokens,
             temperature,
+            kv_type,
             show_tensors,
             no_chat_template,
         } => run_cli(
@@ -81,6 +87,7 @@ fn run() -> Result<(), String> {
             &system,
             max_tokens,
             temperature,
+            &kv_type,
             show_tensors,
             no_chat_template,
         ),
@@ -93,11 +100,18 @@ fn run_cli(
     system: &str,
     max_tokens: usize,
     temperature: f32,
+    kv_type: &str,
     show_tensors: bool,
     no_chat_template: bool,
 ) -> Result<(), String> {
     println!("infer_train - unified inference engine");
     println!("Loading model: {}", model_path);
+
+    // Parse KV cache type
+    let kv_cache_type = KvCacheType::from_str(kv_type).ok_or_else(|| {
+        format!("Invalid KV cache type: {}. Use 'f16' or 'q8_0'", kv_type)
+    })?;
+    println!("KV cache type: {:?}", kv_cache_type);
 
     // Load GGUF file for tokenizer
     let gguf = GgufFile::load(model_path)?;
@@ -156,6 +170,7 @@ fn run_cli(
             prompt,
             max_tokens,
             temperature,
+            kv_cache_type,
             no_chat_template,
         )?;
     } else {
@@ -165,6 +180,7 @@ fn run_cli(
             system,
             max_tokens,
             temperature,
+            kv_cache_type,
         )?;
     }
 
@@ -269,11 +285,13 @@ fn run_single_prompt(
     prompt: &str,
     max_tokens: usize,
     temperature: f32,
+    kv_cache_type: KvCacheType,
     no_chat_template: bool,
 ) -> Result<(), String> {
     println!("\n=== Processing Prompt ===");
     println!("System: {}", system);
     println!("User: {}", prompt);
+    println!("KV cache type: {:?}", kv_cache_type);
 
     // Apply chat template or use raw prompt
     let prompt_text = if no_chat_template {
@@ -298,7 +316,7 @@ fn run_single_prompt(
     };
 
     // Create forward executor first (takes ownership of model)
-    let mut executor = ForwardExecutor::new(model);
+    let mut executor = ForwardExecutor::new_with_kv_type(model, kv_cache_type);
 
     // Get tokenizer and tokenize
     let tokens = {
@@ -357,14 +375,16 @@ fn run_interactive(
     system: &str,
     max_tokens: usize,
     temperature: f32,
+    kv_cache_type: KvCacheType,
 ) -> Result<(), String> {
     println!("\n=== Interactive Mode ===");
     println!("System: {}", system);
+    println!("KV cache type: {:?}", kv_cache_type);
     println!(
         "Type 'quit' to exit, 'clear' to clear history, 'info' for model info.\n"
     );
 
-    let mut executor = ForwardExecutor::new(model);
+    let mut executor = ForwardExecutor::new_with_kv_type(model, kv_cache_type);
 
     let mut history: Vec<ChatMessage> = vec![ChatMessage {
         role: "system".to_string(),
@@ -388,11 +408,7 @@ fn run_interactive(
                 content: system.to_string(),
             }];
             // Reset executor (clears KV cache)
-            executor.seq_pos = 0;
-            for layer in 0..executor.model.config().n_layers {
-                executor.kv_cache_k[layer].fill(0.0);
-                executor.kv_cache_v[layer].fill(0.0);
-            }
+            executor.reset();
             println!("History cleared.\n");
             continue;
         }
