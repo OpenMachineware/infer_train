@@ -29,7 +29,6 @@ enum RepackedWeight {
     Q4_K(Vec<BlockQ4_Kx8>),
     Q5_K(Vec<BlockQ5_Kx8>),
     Q6_K(Vec<BlockQ6_Kx8>),
-    IQ4_XS(Vec<BlockIQ4XSx8>),
     // Q8_0-based formats (32 elements per block)
     Q4_0(Vec<BlockQ4_0x4>),
     IQ4_NL(Vec<BlockIQ4NLx8>),
@@ -183,6 +182,15 @@ pub struct ForwardExecutor {
     #[cfg(target_arch = "aarch64")]
     repacked_weights:
         std::cell::RefCell<std::collections::HashMap<String, RepackedWeight>>,
+    /// Cached repacked input for interleaved GEMM (key: (in_features, n_tokens))
+    /// Avoids redundant repack when gate and up projections share the same input
+    #[cfg(target_arch = "aarch64")]
+    repacked_input: std::cell::RefCell<
+        std::collections::HashMap<
+            (usize, usize),
+            Vec<crate::types::BlockQ8_Kx4>,
+        >,
+    >,
 }
 
 impl ForwardExecutor {
@@ -366,6 +374,8 @@ impl ForwardExecutor {
             ),
             #[cfg(target_arch = "aarch64")]
             repacked_weights: RefCell::new(std::collections::HashMap::new()),
+            #[cfg(target_arch = "aarch64")]
+            repacked_input: RefCell::new(std::collections::HashMap::new()),
         }
     }
 
@@ -493,6 +503,11 @@ impl ForwardExecutor {
 
         self.arena.reset();
         self.ensure_kv_capacity_batch(n_tokens);
+
+        // Clear input repack cache for new prefill batch
+        // Previous batch's repacked input is no longer valid
+        #[cfg(target_arch = "aarch64")]
+        self.repacked_input.borrow_mut().clear();
 
         let config = self.model.config();
         let hidden_size = config.hidden_size;
@@ -2626,21 +2641,30 @@ impl ForwardExecutor {
         outputs: &mut [&mut [f32]],
     ) -> Result<(), String> {
         use crate::backend::arm::interleaved_gemm::{
-            gemm_iq4_xs_x8_q8_k_x4, gemm_q4_k_x8_q8_k_x4, gemm_q5_k_x8_q8_k_x4,
-            gemm_q6_k_8x4_q8_k_x4,
+            gemm_q4_k_x8_q8_k_x4, gemm_q5_k_x8_q8_k_x4, gemm_q6_k_x8_q8_k_x4,
         };
         use crate::backend::arm::repack::{
-            repack_input_q8_k, repack_weight_iq4_xs, repack_weight_q4_k,
-            repack_weight_q5_k, repack_weight_q6_k,
+            repack_input_q8_k, repack_weight_q4_k, repack_weight_q5_k,
+            repack_weight_q6_k,
         };
-        use crate::types::{BlockIQ4XS, BlockQ4_K, BlockQ5_K, BlockQ6_K};
+        use crate::types::{BlockQ4_K, BlockQ5_K, BlockQ6_K};
 
         let nb = in_features / QK_K;
         let q8_k_input = &self.quant_buf_batch.q8_k;
 
-        // Repack input to interleaved format (4 tokens per group)
-        let input_interleaved =
-            repack_input_q8_k(q8_k_input, n_tokens, in_features);
+        // Get or create cached repacked input
+        // Key: (in_features, n_tokens) - same input is reused for gate and up projections
+        let input_key = (in_features, n_tokens);
+        {
+            let mut cache = self.repacked_input.borrow_mut();
+            if !cache.contains_key(&input_key) {
+                let repacked =
+                    repack_input_q8_k(q8_k_input, n_tokens, in_features);
+                cache.insert(input_key, repacked);
+            }
+        }
+        let cache = self.repacked_input.borrow();
+        let input_interleaved = cache.get(&input_key).unwrap();
 
         // Process each weight
         for (i, weight_name) in weight_names.iter().enumerate() {
@@ -2704,19 +2728,6 @@ impl ForwardExecutor {
                                 in_features,
                             ))
                         }
-                        QuantType::IQ4_XS => {
-                            let weights: &[BlockIQ4XS] = unsafe {
-                                std::slice::from_raw_parts(
-                                    weight_data.as_ptr() as *const BlockIQ4XS,
-                                    out_features * nb,
-                                )
-                            };
-                            RepackedWeight::IQ4_XS(repack_weight_iq4_xs(
-                                weights,
-                                out_features,
-                                in_features,
-                            ))
-                        }
                         _ => {
                             return Err(format!(
                                 "Unsupported quant type {:?} for interleaved GEMM",
@@ -2756,18 +2767,7 @@ impl ForwardExecutor {
                     );
                 },
                 (QuantType::Q6_K, RepackedWeight::Q6_K(weights)) => unsafe {
-                    gemm_q6_k_8x4_q8_k_x4(
-                        weights,
-                        &input_interleaved,
-                        outputs[i],
-                        out_features,
-                        in_features,
-                        n_tokens,
-                        self.n_threads_batch,
-                    );
-                },
-                (QuantType::IQ4_XS, RepackedWeight::IQ4_XS(weights)) => unsafe {
-                    gemm_iq4_xs_x8_q8_k_x4(
+                    gemm_q6_k_x8_q8_k_x4(
                         weights,
                         &input_interleaved,
                         outputs[i],
@@ -2900,10 +2900,7 @@ impl ForwardExecutor {
 
         if matches!(
             quant_type,
-            QuantType::Q4_K
-                | QuantType::Q5_K
-                | QuantType::Q6_K
-                | QuantType::IQ4_XS
+            QuantType::Q4_K | QuantType::Q5_K | QuantType::Q6_K
         ) {
             // Quantize hidden state
             self.quant_buf.resize(actual_hidden, QuantFormat::Q8_K);
