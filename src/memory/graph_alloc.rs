@@ -1,30 +1,30 @@
 // SPDX-License-Identifier: Apache-2.0-or-later
 // Copyright 2026 Jia Liu
 
-//! Graph allocator with lifetime tracking (参考实现 ggml_gallocr design)
+//! Graph allocator with lifetime tracking (reference implementation ggml_gallocr design)
 //!
-//! Key optimizations from 参考实现:
+//! Key optimizations from reference implementation:
 //! 1. Track n_children (consumer count) for each tensor
 //! 2. Track n_views (view reference count) for view tensors
 //! 3. Free tensor memory when n_children == 0 && n_views == 0
 //! 4. In-place operation detection for supported ops
 //! 5. Memory reuse across layers via free block management
 //!
-//! This is a direct port of 参考实现's ggml-alloc.c design with
+//! This is a direct port of reference implementation's ggml-alloc.c design with
 //! the same allocation strategy and lifetime tracking algorithm.
 
 use std::collections::HashMap;
 use std::ptr;
 
 // ============================================================================
-// Core Types (matching 参考实现)
+// Core Types (matching reference implementation)
 // ============================================================================
 
-/// Maximum number of free blocks to track (same as 参考实现's MAX_FREE_BLOCKS)
+/// Maximum number of free blocks to track (same as reference implementation's MAX_FREE_BLOCKS)
 const MAX_FREE_BLOCKS: usize = 256;
 
 /// Relative memory address within an allocation
-/// Matches 参考实现's `struct buffer_address`
+/// Matches reference implementation's `struct buffer_address`
 #[derive(Clone, Copy, Debug, Default)]
 struct BufferAddress {
     chunk: i32,    // -1 means invalid
@@ -36,7 +36,7 @@ impl BufferAddress {
 }
 
 /// Free block in the allocator
-/// Matches 参考实现's `struct free_block`
+/// Matches reference implementation's `struct free_block`
 #[derive(Clone, Copy, Debug)]
 struct FreeBlock {
     offset: usize,
@@ -44,7 +44,7 @@ struct FreeBlock {
 }
 
 /// Hash node for tracking tensor lifetime
-/// Matches 参考实现's hash table for tensor metadata
+/// Matches reference implementation's hash table for tensor metadata
 #[derive(Clone, Debug, Default)]
 struct HashNode {
     n_children: u32, // Number of consumers
@@ -74,7 +74,7 @@ struct NodeAlloc {
 // ============================================================================
 
 /// Dynamic allocator for a single buffer
-/// Matches 参考实现's `struct ggml_dyn_tallocr`
+/// Matches reference implementation's `struct ggml_dyn_tallocr`
 struct DynTAlloc {
     alignment: usize,
     max_chunk_size: usize,
@@ -100,7 +100,7 @@ impl DynTAlloc {
     }
 
     /// Allocate bytes, returning offset
-    /// Matches 参考实现's `ggml_dyn_tallocr_alloc`
+    /// Matches reference implementation's `ggml_dyn_tallocr_alloc`
     fn alloc(&mut self, size: usize, tensor_name: &str) -> usize {
         let size = self.aligned_offset(size);
 
@@ -157,7 +157,7 @@ impl DynTAlloc {
     }
 
     /// Free bytes at the given address
-    /// Matches 参考实现's `ggml_dyn_tallocr_free_bytes`
+    /// Matches reference implementation's `ggml_dyn_tallocr_free_bytes`
     fn free(&mut self, addr: usize, size: usize) {
         let size = self.aligned_offset(size);
 
@@ -249,7 +249,7 @@ impl DynTAlloc {
 // ============================================================================
 
 /// Graph allocator with lifetime tracking
-/// Matches 参考实现's `struct ggml_gallocr`
+/// Matches reference implementation's `struct ggml_gallocr`
 pub struct GraphAllocator {
     /// Memory buffer
     buffer: Vec<u8>,
@@ -309,7 +309,7 @@ pub enum OpType {
 
 impl OpType {
     /// Check if this operation can be done in-place
-    /// Matches 参考实现's `ggml_op_can_inplace`
+    /// Matches reference implementation's `ggml_op_can_inplace`
     pub fn can_inplace(&self) -> bool {
         matches!(
             self,
@@ -399,7 +399,7 @@ impl GraphAllocator {
     }
 
     /// Allocate a tensor node
-    /// Matches 参考实现's `ggml_gallocr_allocate_node`
+    /// Matches reference implementation's `ggml_gallocr_allocate_node`
     fn allocate_node(
         &mut self,
         tensor_id: usize,
@@ -428,7 +428,7 @@ impl GraphAllocator {
     }
 
     /// Free a tensor node
-    /// Matches 参考实现's `ggml_gallocr_free_node`
+    /// Matches reference implementation's `ggml_gallocr_free_node`
     fn free_node(&mut self, tensor_id: usize, size: usize, name: &str) {
         let node = self.hash_set.get(&tensor_id);
         if let Some(node) = node {
@@ -445,13 +445,13 @@ impl GraphAllocator {
     }
 
     /// Reserve memory for a graph (analysis pass)
-    /// Matches 参考实现's `ggml_gallocr_reserve`
+    /// Matches reference implementation's `ggml_gallocr_reserve`
     pub fn reserve(&mut self, graph: &ComputeGraph) -> bool {
         // Reset state
         self.reset();
 
         // First pass: count children and views for each tensor
-        // Matches 参考实现's `ggml_gallocr_alloc_graph_impl` first part
+        // Matches reference implementation's `ggml_gallocr_alloc_graph_impl` first part
 
         // Process leafs (inputs)
         for (i, leaf) in graph.leafs.iter().enumerate() {
@@ -484,7 +484,7 @@ impl GraphAllocator {
         }
 
         // Second pass: allocate tensors in order, free when no longer needed
-        // Matches 参考实现's `ggml_gallocr_alloc_graph_impl` second part
+        // Matches reference implementation's `ggml_gallocr_alloc_graph_impl` second part
 
         // Allocate leafs
         for (i, leaf) in graph.leafs.iter().enumerate() {
@@ -805,7 +805,7 @@ impl GraphAllocator {
     /// Allocate memory for a transformer layer forward pass
     /// Returns memory offsets for each tensor (not the actual slices)
     ///
-    /// This matches 参考实现's approach where:
+    /// This matches reference implementation's approach where:
     /// 1. normed_attn is freed after Q, K, V projections
     /// 2. Q, K, V are freed after attention
     /// 3. attn_output is freed after output projection

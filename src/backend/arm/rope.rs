@@ -184,83 +184,81 @@ pub fn rope_f32_inplace(
     assert_eq!(n_dims % 2, 0);
     assert!(head_dim % 4 == 0, "head_dim must be multiple of 4 for NEON");
 
-    unsafe {
-        let n_heads = n / head_dim;
-        let half_n_dims = n_dims / 2;
+    let n_heads = n / head_dim;
+    let half_n_dims = n_dims / 2;
 
-        for h in 0..n_heads {
-            let offset = h * head_dim;
+    for h in 0..n_heads {
+        let offset = h * head_dim;
 
-            // Process 4 pairs at a time using NEON
-            let mut i = 0;
-            while i + 3 < half_n_dims {
-                let idx0 = offset + i;
-                let idx1 = offset + i + half_n_dims;
+        // Process 4 pairs at a time using NEON
+        let mut i = 0;
+        while i + 3 < half_n_dims {
+            let idx0 = offset + i;
+            let idx1 = offset + i + half_n_dims;
 
-                // Compute frequencies for 4 pairs
-                let mut freqs = [0.0f32; 4];
-                for k in 0..4 {
-                    let freq_dim = (i + k) as f32;
-                    freqs[k] = freq_base.powf(-2.0 * freq_dim / n_dims as f32);
-                }
-                let theta0 = pos as f32 * freqs[0];
-                let theta1 = pos as f32 * freqs[1];
-                let theta2 = pos as f32 * freqs[2];
-                let theta3 = pos as f32 * freqs[3];
+            // Compute frequencies for 4 pairs
+            let mut freqs = [0.0f32; 4];
+            for k in 0..4 {
+                let freq_dim = (i + k) as f32;
+                freqs[k] = freq_base.powf(-2.0 * freq_dim / n_dims as f32);
+            }
+            let theta0 = pos as f32 * freqs[0];
+            let theta1 = pos as f32 * freqs[1];
+            let theta2 = pos as f32 * freqs[2];
+            let theta3 = pos as f32 * freqs[3];
 
-                let cos0 = theta0.cos();
-                let sin0 = theta0.sin();
-                let cos1 = theta1.cos();
-                let sin1 = theta1.sin();
-                let cos2 = theta2.cos();
-                let sin2 = theta2.sin();
-                let cos3 = theta3.cos();
-                let sin3 = theta3.sin();
+            let cos0 = theta0.cos();
+            let sin0 = theta0.sin();
+            let cos1 = theta1.cos();
+            let sin1 = theta1.sin();
+            let cos2 = theta2.cos();
+            let sin2 = theta2.sin();
+            let cos3 = theta3.cos();
+            let sin3 = theta3.sin();
 
-                // Process 4 pairs
-                let x0 = x[idx0];
-                let x1 = x[idx1];
-                x[idx0] = x0 * cos0 - x1 * sin0;
-                x[idx1] = x0 * sin0 + x1 * cos0;
+            // Process 4 pairs
+            let x0 = x[idx0];
+            let x1 = x[idx1];
+            x[idx0] = x0 * cos0 - x1 * sin0;
+            x[idx1] = x0 * sin0 + x1 * cos0;
 
-                let x0 = x[idx0 + 1];
-                let x1 = x[idx1 + 1];
-                x[idx0 + 1] = x0 * cos1 - x1 * sin1;
-                x[idx1 + 1] = x0 * sin1 + x1 * cos1;
+            let x0 = x[idx0 + 1];
+            let x1 = x[idx1 + 1];
+            x[idx0 + 1] = x0 * cos1 - x1 * sin1;
+            x[idx1 + 1] = x0 * sin1 + x1 * cos1;
 
-                let x0 = x[idx0 + 2];
-                let x1 = x[idx1 + 2];
-                x[idx0 + 2] = x0 * cos2 - x1 * sin2;
-                x[idx1 + 2] = x0 * sin2 + x1 * cos2;
+            let x0 = x[idx0 + 2];
+            let x1 = x[idx1 + 2];
+            x[idx0 + 2] = x0 * cos2 - x1 * sin2;
+            x[idx1 + 2] = x0 * sin2 + x1 * cos2;
 
-                let x0 = x[idx0 + 3];
-                let x1 = x[idx1 + 3];
-                x[idx0 + 3] = x0 * cos3 - x1 * sin3;
-                x[idx1 + 3] = x0 * sin3 + x1 * cos3;
+            let x0 = x[idx0 + 3];
+            let x1 = x[idx1 + 3];
+            x[idx0 + 3] = x0 * cos3 - x1 * sin3;
+            x[idx1 + 3] = x0 * sin3 + x1 * cos3;
 
-                i += 4;
+            i += 4;
+        }
+
+        // Handle remainder
+        for j in i..half_n_dims {
+            let idx0 = offset + j;
+            let idx1 = offset + j + half_n_dims;
+            if idx1 >= n {
+                break;
             }
 
-            // Handle remainder
-            for j in i..half_n_dims {
-                let idx0 = offset + j;
-                let idx1 = offset + j + half_n_dims;
-                if idx1 >= n {
-                    break;
-                }
+            let freq_dim = j as f32;
+            let freq = freq_base.powf(-2.0 * freq_dim / n_dims as f32);
+            let theta = pos as f32 * freq;
+            let cos_theta = theta.cos();
+            let sin_theta = theta.sin();
 
-                let freq_dim = j as f32;
-                let freq = freq_base.powf(-2.0 * freq_dim / n_dims as f32);
-                let theta = pos as f32 * freq;
-                let cos_theta = theta.cos();
-                let sin_theta = theta.sin();
+            let x0 = x[idx0];
+            let x1 = x[idx1];
 
-                let x0 = x[idx0];
-                let x1 = x[idx1];
-
-                x[idx0] = x0 * cos_theta - x1 * sin_theta;
-                x[idx1] = x0 * sin_theta + x1 * cos_theta;
-            }
+            x[idx0] = x0 * cos_theta - x1 * sin_theta;
+            x[idx1] = x0 * sin_theta + x1 * cos_theta;
         }
     }
 }

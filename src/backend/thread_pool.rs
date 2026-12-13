@@ -2,7 +2,9 @@
 // Copyright 2026 Jia Liu
 
 // High-performance parallel execution for CPU inference
-// Based on 参考实现's thread allocation strategy
+// Based on reference implementation's thread allocation strategy
+// Allow unused code that may be used in future optimizations
+#![allow(dead_code)]
 
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -14,7 +16,7 @@ fn num_cpus() -> usize {
 }
 
 /// Get number of performance cores on Apple Silicon
-/// Uses hw.perflevel0.physicalcpu sysctl (same as 参考实现)
+/// Uses hw.perflevel0.physicalcpu sysctl (same as reference implementation)
 #[cfg(target_os = "macos")]
 fn num_perf_cores() -> Option<usize> {
     use std::ffi::CStr;
@@ -40,7 +42,7 @@ fn num_perf_cores() -> Option<usize> {
 }
 
 /// Get optimal thread count for inference
-/// Matches 参考实现's strategy:
+/// Matches reference implementation's strategy:
 /// - If user sets INFER_N_THREADS, use that
 /// - On Apple Silicon, use number of performance cores (hw.perflevel0.physicalcpu)
 /// - Otherwise, use half of logical cores (default fallback)
@@ -52,7 +54,7 @@ pub fn optimal_threads() -> usize {
     }
 
     // On Apple Silicon, use performance cores only
-    // This matches 参考实现's behavior and avoids memory bandwidth contention
+    // This matches reference implementation's behavior and avoids memory bandwidth contention
     if let Some(n) = num_perf_cores() {
         return n;
     }
@@ -62,7 +64,7 @@ pub fn optimal_threads() -> usize {
     if total <= 4 { total } else { total / 2 }
 }
 
-/// GEMV/GEMM thread allocation strategy (参考实现 style)
+/// GEMV/GEMM thread allocation strategy (reference implementation style)
 /// Returns (n_threads, chunk_size, parallelize_rows)
 ///
 /// # Arguments
@@ -75,7 +77,7 @@ pub fn optimal_threads() -> usize {
 /// * `chunk_size` - Size of each work chunk
 /// * `parallelize_rows` - If true, parallelize across output dimension
 ///
-/// Based on 参考实现's ggml_compute_forward_mul_mat strategy:
+/// Based on reference implementation's ggml_compute_forward_mul_mat strategy:
 /// - nr0 > nr1: parallelize rows (decode: single token, many outputs)
 /// - nr1 > nr0: parallelize batch (prefill: many tokens, few outputs)
 /// - chunk_size adaptive: 64 for small dimension, 16 for large dimension
@@ -93,7 +95,7 @@ pub fn gemv_thread_strategy(
     let parallelize_rows = nr0 > nr1;
 
     // Choose chunk size based on dimension size
-    // 参考实现: if nr0 == 1 || nr1 == 1, use chunk_size = 64
+    // reference implementation: if nr0 == 1 || nr1 == 1, use chunk_size = 64
     let chunk_size = if nr0 == 1 || nr1 == 1 { 64 } else { 16 };
 
     // Calculate number of chunks
@@ -108,14 +110,14 @@ pub fn gemv_thread_strategy(
     // Using all 16 threads causes cache thrashing and is slower
     let effective_max_threads = if nr1 == 1 {
         // Decode mode: limit to performance cores (4) or n_chunks, whichever is smaller
-        // This matches 参考实现's behavior for small models
+        // This matches reference implementation's behavior for small models
         max_threads.min(4).min(n_chunks)
     } else {
         // Prefill mode: use all threads
         max_threads
     };
 
-    // 参考实现: if n_chunks < nth * 4, re-chunk by thread
+    // reference implementation: if n_chunks < nth * 4, re-chunk by thread
     // This ensures enough work for work stealing
     let n_threads = if n_chunks < effective_max_threads * 4 {
         // Not enough chunks, reduce threads
@@ -146,7 +148,7 @@ struct PoolState {
     use_fixed: AtomicBool, // If true, use fixed distribution instead of work stealing
 }
 
-/// Persistent thread pool (参考实现 style)
+/// Persistent thread pool (reference implementation style)
 pub struct ThreadPool {
     n_threads: usize, // Total threads in pool
     threads: Vec<JoinHandle<()>>,
@@ -185,9 +187,9 @@ impl ThreadPool {
             let s = state.clone();
             let handle = thread::spawn(move || {
                 let mut my_gen = 0usize;
-                let mut spin_count = 0usize;
+                let mut _spin_count = 0usize;
                 // Track the last max_active to detect transitions
-                let mut last_max_active = i32::MAX;
+                let mut _last_max_active = i32::MAX;
 
                 loop {
                     // Spin wait for new work or shutdown
@@ -198,7 +200,7 @@ impl ThreadPool {
                         std::hint::spin_loop();
                     }
 
-                    spin_count = 0; // Reset when waking up
+                    _spin_count = 0; // Reset when waking up
 
                     if s.shutdown.load(Ordering::Acquire) {
                         return;
@@ -238,7 +240,7 @@ impl ThreadPool {
                             unsafe { work_fn(chunk, tid, work_data) };
                         }
                     } else {
-                        // Work stealing (参考实现 style)
+                        // Work stealing (reference implementation style)
                         // Each thread starts from its own chunk to reduce initial contention
                         let mut current_chunk = tid; // Start from own thread ID
                         while current_chunk < n_chunks {
@@ -267,7 +269,7 @@ impl ThreadPool {
     }
 
     /// Execute work in parallel with specified max threads
-    /// Uses fixed distribution when n_chunks < max_threads * 4 (参考实现 strategy)
+    /// Uses fixed distribution when n_chunks < max_threads * 4 (reference implementation strategy)
     pub unsafe fn execute_with_max(
         &self,
         n_chunks: usize,
@@ -296,7 +298,7 @@ impl ThreadPool {
         let cur_gen = self.state.generation.load(Ordering::Relaxed);
         let new_gen = cur_gen.wrapping_add(1);
 
-        // 参考实现: use fixed distribution when n_chunks < nth * 4
+        // reference implementation: use fixed distribution when n_chunks < nth * 4
         // This avoids atomic overhead when there are too few chunks
         let use_fixed = n_chunks < max_threads * 4;
 
@@ -322,7 +324,7 @@ impl ThreadPool {
         self.state.wait_cvar.notify_all();
 
         // Main thread works too (tid = 0) if max_threads >= 1
-        // 参考实现 optimization: each thread starts from its own chunk to reduce
+        // reference implementation optimization: each thread starts from its own chunk to reduce
         // initial cache contention
         if max_threads >= 1 {
             if use_fixed {
@@ -356,7 +358,7 @@ impl ThreadPool {
             self.state.done.store(true, Ordering::Release);
         }
 
-        // Spin wait for completion (like 参考实现) - avoid mutex/condvar overhead
+        // Spin wait for completion (like reference implementation) - avoid mutex/condvar overhead
         while !self.state.done.load(Ordering::Acquire) {
             std::hint::spin_loop();
         }
@@ -562,7 +564,7 @@ impl GraphExecutor {
 
         // Multi-threaded: use scoped threads with barrier
         // Each thread executes the same operation sequence, synchronized by barrier
-        // This matches 参考实现's graph execution pattern
+        // This matches reference implementation's graph execution pattern
         execute_graph_with_barrier(ops, self.n_threads, &self.barrier);
     }
 

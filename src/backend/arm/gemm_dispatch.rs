@@ -3,6 +3,9 @@
 // 1. Try interleaved (for F32/Q8_0 input with repacked weights)
 // 2. Fallback to standard GEMM with vec_dot
 
+// Allow quantization format names like Q8_K, Q8_0
+#![allow(non_camel_case_types)]
+
 use crate::types::{QK_K, QK8_0, QuantType};
 
 /// GEMM kernel capabilities and preferences

@@ -9,7 +9,7 @@ use crate::backend::arm::{
     rope::rope_f32_inplace,
 };
 use crate::inference::{LayerWeightNames, QuantFormat, SimpleModel};
-use crate::types::{BlockQ8_0, BlockQ8_K, QK_K, QK8_0};
+use crate::types::{BlockQ8_0, BlockQ8_K, QK8_0};
 
 /// Compute standard attention forward pass
 ///

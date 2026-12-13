@@ -929,7 +929,7 @@ impl TryFrom<&str> for TokenizerType {
     }
 }
 
-// Token type from GGUF (matches 参考实现)
+// Token type from GGUF (matches reference implementation)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TokenType {
     Normal = 1,

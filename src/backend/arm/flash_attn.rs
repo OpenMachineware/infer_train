@@ -2,6 +2,10 @@
 // Copyright 2026 Jia Liu
 
 // Flash Attention using online softmax algorithm (NEON optimized)
+// Allow uppercase variable names for mathematical notation (M, S, KQ, VKQ)
+#![allow(non_snake_case)]
+// Allow unsafe in unsafe functions for NEON intrinsics
+#![allow(unused_unsafe)]
 //
 // Supported KV cache formats:
 // - F32: flash_attn_f32 (debug reference)

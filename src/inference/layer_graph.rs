@@ -2,11 +2,11 @@
 // Copyright 2026 Jia Liu
 
 // Layer-level GEMV graph execution for reduced synchronization overhead
-// Inspired by 参考实现's ggml_compute_graph approach
+// Inspired by reference implementation's ggml_compute_graph approach
 
 use crate::backend::arm::gemv::GemvOp;
 use crate::backend::thread_pool::parallel_stealing_raw;
-use crate::types::{BlockQ8_K, QK_K};
+use crate::types::BlockQ8_K;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Input source for a GEMV operation

@@ -5,8 +5,8 @@
 // with K-extent optimization for L1 cache reuse
 
 use crate::types::{
-    BlockIQ4NL, BlockIQ4XS, BlockQ4_0, BlockQ4_K, BlockQ5_K, BlockQ6_K,
-    BlockQ8_0, BlockQ8_K, QK_K,
+    BlockIQ4XS, BlockQ4_0, BlockQ4_K, BlockQ5_K, BlockQ6_K, BlockQ8_0,
+    BlockQ8_K, QK_K,
 };
 
 use super::vec_dot::{

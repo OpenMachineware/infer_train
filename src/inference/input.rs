@@ -1,5 +1,8 @@
 // Input quantization types for inference
 
+// Allow quantization format names like Q8_K, Q8_Kx4
+#![allow(non_camel_case_types)]
+
 use crate::backend::arm::quant;
 use crate::types::*;
 

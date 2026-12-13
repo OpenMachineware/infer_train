@@ -5,7 +5,7 @@
 //!
 //! This module provides:
 //! - `arena`: Compute arena for zero-allocation temporary buffers
-//! - `graph_alloc`: Graph allocator with lifetime tracking (参考实现 style)
+//! - `graph_alloc`: Graph allocator with lifetime tracking (reference implementation style)
 //! - `paged`: Paged KV cache for memory-efficient long context
 //! - `topology`: System memory topology detection
 
