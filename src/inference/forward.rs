@@ -6,7 +6,7 @@
 use std::cell::RefCell;
 
 use crate::backend::arm::{
-    activation::{silu_f32_inplace, swiglu_f32_inplace},
+    activation::{silu_f32_inplace, swiglu_f32_inplace_parallel},
     flash_attn::{
         flash_attn_f16, flash_attn_multihead_causal_tiled_f16,
         flash_attn_q8_0_optimized,
@@ -939,7 +939,7 @@ impl ForwardExecutor {
             (None, None)
         };
 
-        // SwiGLU with parallel quantization of gate for Down projection
+        // SwiGLU activation (silu(gate) * up)
         let t_swiglu = std::time::Instant::now();
 
         let gate_after_silu = if self.debug_mode {
@@ -952,19 +952,21 @@ impl ForwardExecutor {
             saved
         } else {
             // Fast path: fused NEON kernel
-            swiglu_f32_inplace(gate, up);
+            swiglu_f32_inplace_parallel(gate, up);
             None
         };
 
+        self.time_op("swiglu", t_swiglu.elapsed().as_micros() as u64);
+
         // Quantize gate * up for Down projection
         // gate now contains silu(gate) * up result
+        let t_quant = std::time::Instant::now();
         let gate_nb = (config.intermediate_size + QK_K - 1) / QK_K;
         if self.gate_q8k.len() < gate_nb {
             self.gate_q8k.resize(gate_nb, unsafe { std::mem::zeroed() });
         }
         quant::quantize_q8_k(gate, &mut self.gate_q8k[..gate_nb]);
-
-        self.time_op("swiglu", t_swiglu.elapsed().as_micros() as u64);
+        self.time_op("quant_ffn", t_quant.elapsed().as_micros() as u64);
 
         // Save gate * up for debugging
         let gate_times_up_debug =
@@ -1463,9 +1465,9 @@ impl ForwardExecutor {
         }
         self.time_op("gate_up_proj", t_gate_up.elapsed().as_micros() as u64);
 
-        // Batch SwiGLU - fused NEON kernel
+        // Batch SwiGLU - fused NEON kernel with parallel processing
         let t_swiglu = std::time::Instant::now();
-        swiglu_f32_inplace(gate, up);
+        swiglu_f32_inplace_parallel(gate, up);
         self.time_op("swiglu", t_swiglu.elapsed().as_micros() as u64);
 
         // Batch Down projection

@@ -214,6 +214,33 @@ pub fn swiglu_f32_inplace(gate: &mut [f32], up: &[f32]) {
     unsafe { swiglu_f32_inplace_neon(gate, up) };
 }
 
+/// Parallel in-place SwiGLU using rayon
+/// gate = silu(gate) * up
+#[cfg(target_arch = "aarch64")]
+pub fn swiglu_f32_inplace_parallel(gate: &mut [f32], up: &[f32]) {
+    use rayon::prelude::*;
+
+    debug_assert_eq!(gate.len(), up.len());
+    let n = gate.len();
+
+    // Use parallel chunks for large arrays
+    // Each chunk should be at least 4KB to amortize thread overhead
+    const MIN_CHUNK_SIZE: usize = 4096;
+
+    if n < MIN_CHUNK_SIZE * 2 {
+        // Small array: single-threaded is faster
+        unsafe { swiglu_f32_inplace_neon(gate, up) };
+        return;
+    }
+
+    // Use rayon's parallel iterator for safe parallel mutable access
+    gate.par_chunks_mut(MIN_CHUNK_SIZE)
+        .zip(up.par_chunks(MIN_CHUNK_SIZE))
+        .for_each(|(gate_chunk, up_chunk)| {
+            unsafe { swiglu_f32_inplace_neon(gate_chunk, up_chunk) };
+        });
+}
+
 // Fallback scalar implementations
 #[cfg(not(target_arch = "aarch64"))]
 pub fn silu_f32(x: &[f32], output: &mut [f32]) {
