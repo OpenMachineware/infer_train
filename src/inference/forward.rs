@@ -193,6 +193,10 @@ pub struct ForwardExecutor {
             Vec<crate::types::BlockQ8_Kx4>,
         >,
     >,
+    /// Pre-allocated interleaved input buffer for fused quantization
+    /// Size: max_tokens/4 * max_features/256 * sizeof(BlockQ8_Kx4)
+    #[cfg(target_arch = "aarch64")]
+    fused_quant_buf: Vec<crate::types::BlockQ8_Kx4>,
 }
 
 impl ForwardExecutor {
@@ -330,6 +334,15 @@ impl ForwardExecutor {
         let attn_output_q8k = vec![unsafe { std::mem::zeroed() }; hidden_nb];
         let gate_q8k = vec![unsafe { std::mem::zeroed() }; intermediate_nb];
 
+        // Pre-allocate fused quantization buffer for interleaved GEMM
+        // Size: max_batch/4 * max(hidden_nb, intermediate_nb)
+        #[cfg(target_arch = "aarch64")]
+        let fused_quant_buf = {
+            let max_token_groups = (max_batch + 3) / 4;
+            let max_nb = hidden_nb.max(intermediate_nb);
+            vec![unsafe { std::mem::zeroed() }; max_token_groups * max_nb]
+        };
+
         Self {
             model,
             kv_cache_type,
@@ -378,6 +391,8 @@ impl ForwardExecutor {
             repacked_weights: RefCell::new(std::collections::HashMap::new()),
             #[cfg(target_arch = "aarch64")]
             repacked_input: RefCell::new(std::collections::HashMap::new()),
+            #[cfg(target_arch = "aarch64")]
+            fused_quant_buf,
         }
     }
 
@@ -1337,29 +1352,96 @@ impl ForwardExecutor {
         )?;
         self.time_op("ffn_norm", t_ffn_norm.elapsed().as_micros() as u64);
 
-        // Quantize FFN batch input
-        let t_ffn_quant = std::time::Instant::now();
-        quantize_input_batch(
-            normed_ffn,
-            hidden_size,
-            n_tokens,
-            quant_type,
-            &mut self.quant_buf_batch,
-        )?;
-        self.time_op("ffn_quant", t_ffn_quant.elapsed().as_micros() as u64);
-        let ffn_quant_format = self.quant_buf_batch.active;
+        // Check if fused interleaved GEMM is applicable for gate/up projections
+        // Requirements: n_tokens % 4 == 0, out_features % 8 == 0
+        #[cfg(target_arch = "aarch64")]
+        let can_use_fused_interleaved = {
+            let gate_quant_type = self.get_weight_quant_type(&weights.ffn_gate);
+            let up_quant_type = self.get_weight_quant_type(&weights.ffn_up);
+            let gate_intermediate_size = gate.len() / n_tokens;
+            let up_intermediate_size = up.len() / n_tokens;
 
-        // Batch Gate/Up projections - single synchronization using graph execution
-        // CRITICAL: Both GEMMs share one thread pool sync, matching reference implementation's graph pattern
+            n_tokens % 4 == 0
+                && gate_intermediate_size % 8 == 0
+                && up_intermediate_size % 8 == 0
+                && matches!(
+                    gate_quant_type,
+                    QuantType::Q4_K | QuantType::Q5_K | QuantType::Q6_K
+                )
+                && matches!(
+                    up_quant_type,
+                    QuantType::Q4_K | QuantType::Q5_K | QuantType::Q6_K
+                )
+        };
+
+        #[cfg(not(target_arch = "aarch64"))]
+        let can_use_fused_interleaved = false;
+
+        // Check if down_proj can use interleaved GEMM
+        #[cfg(target_arch = "aarch64")]
+        let can_use_interleaved_down = {
+            let down_quant_type = self.get_weight_quant_type(&weights.ffn_down);
+            n_tokens % 4 == 0
+                && hidden_size % 8 == 0
+                && matches!(
+                    down_quant_type,
+                    QuantType::Q4_K | QuantType::Q5_K | QuantType::Q6_K
+                )
+        };
+
+        #[cfg(not(target_arch = "aarch64"))]
+        let can_use_interleaved_down = false;
+
+        // Batch Gate/Up projections
         let t_gate_up = std::time::Instant::now();
 
-        self.linear_gemm_batch_graph(
-            ffn_quant_format,
-            hidden_size,
-            n_tokens,
-            &[&weights.ffn_gate, &weights.ffn_up],
-            &mut [gate, up],
-        )?;
+        #[cfg(target_arch = "aarch64")]
+        if can_use_fused_interleaved {
+            // Fused path: F32 -> Q8_Kx4 -> GEMM (single pass, no pre-quantization)
+            self.linear_gemm_batch_interleaved_fused(
+                normed_ffn,
+                hidden_size,
+                n_tokens,
+                &[&weights.ffn_gate, &weights.ffn_up],
+                &mut [gate, up],
+            )?;
+        } else {
+            // Fallback: quantize first, then GEMM
+            quantize_input_batch(
+                normed_ffn,
+                hidden_size,
+                n_tokens,
+                quant_type,
+                &mut self.quant_buf_batch,
+            )?;
+            let ffn_quant_format = self.quant_buf_batch.active;
+            self.linear_gemm_batch_graph(
+                ffn_quant_format,
+                hidden_size,
+                n_tokens,
+                &[&weights.ffn_gate, &weights.ffn_up],
+                &mut [gate, up],
+            )?;
+        }
+
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            quantize_input_batch(
+                normed_ffn,
+                hidden_size,
+                n_tokens,
+                quant_type,
+                &mut self.quant_buf_batch,
+            )?;
+            let ffn_quant_format = self.quant_buf_batch.active;
+            self.linear_gemm_batch_graph(
+                ffn_quant_format,
+                hidden_size,
+                n_tokens,
+                &[&weights.ffn_gate, &weights.ffn_up],
+                &mut [gate, up],
+            )?;
+        }
         self.time_op("gate_up_proj", t_gate_up.elapsed().as_micros() as u64);
 
         // Batch SwiGLU - fused NEON kernel
@@ -1367,32 +1449,59 @@ impl ForwardExecutor {
         swiglu_f32_inplace(gate, up);
         self.time_op("swiglu", t_swiglu.elapsed().as_micros() as u64);
 
-        // Batch Down projection - use optimized graph path
-        // Quantize gate output (intermediate_size dimension)
-        let down_proj_quant_type =
-            self.get_weight_quant_type(&weights.ffn_down);
-        let t_down_quant = std::time::Instant::now();
-        quantize_input_batch(
-            gate,
-            intermediate_size,
-            n_tokens,
-            down_proj_quant_type,
-            &mut self.quant_buf_batch,
-        )?;
-        self.time_op(
-            "down_proj_quant",
-            t_down_quant.elapsed().as_micros() as u64,
-        );
-        let down_proj_quant_format = self.quant_buf_batch.active;
-
+        // Batch Down projection
         let t_down = std::time::Instant::now();
-        self.linear_gemm_batch_graph(
-            down_proj_quant_format,
-            intermediate_size,
-            n_tokens,
-            &[&weights.ffn_down],
-            &mut [ffn_out],
-        )?;
+        #[cfg(target_arch = "aarch64")]
+        if can_use_interleaved_down {
+            // Fused interleaved path: F32 -> Q8_Kx4 -> GEMM
+            self.linear_gemm_batch_interleaved_fused(
+                gate,
+                intermediate_size,
+                n_tokens,
+                &[&weights.ffn_down],
+                &mut [ffn_out],
+            )?;
+        } else {
+            // Fallback: quantize first, then GEMM
+            let down_proj_quant_type =
+                self.get_weight_quant_type(&weights.ffn_down);
+            quantize_input_batch(
+                gate,
+                intermediate_size,
+                n_tokens,
+                down_proj_quant_type,
+                &mut self.quant_buf_batch,
+            )?;
+            let down_proj_quant_format = self.quant_buf_batch.active;
+            self.linear_gemm_batch_graph(
+                down_proj_quant_format,
+                intermediate_size,
+                n_tokens,
+                &[&weights.ffn_down],
+                &mut [ffn_out],
+            )?;
+        }
+
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let down_proj_quant_type =
+                self.get_weight_quant_type(&weights.ffn_down);
+            quantize_input_batch(
+                gate,
+                intermediate_size,
+                n_tokens,
+                down_proj_quant_type,
+                &mut self.quant_buf_batch,
+            )?;
+            let down_proj_quant_format = self.quant_buf_batch.active;
+            self.linear_gemm_batch_graph(
+                down_proj_quant_format,
+                intermediate_size,
+                n_tokens,
+                &[&weights.ffn_down],
+                &mut [ffn_out],
+            )?;
+        }
         self.time_op("down_proj", t_down.elapsed().as_micros() as u64);
 
         // Batch residual
@@ -2677,6 +2786,181 @@ impl ForwardExecutor {
             // Get or create repacked weight from cache
             let key =
                 format!("{}:{}:{}", weight_name, out_features, in_features);
+            {
+                let mut cache = self.repacked_weights.borrow_mut();
+                if !cache.contains_key(&key) {
+                    let weight_data =
+                        self.model.get_tensor(weight_name).ok_or(format!(
+                            "Weight data '{}' not found",
+                            weight_name
+                        ))?;
+
+                    let repacked = match quant_type {
+                        QuantType::Q4_K => {
+                            let weights: &[BlockQ4_K] = unsafe {
+                                std::slice::from_raw_parts(
+                                    weight_data.as_ptr() as *const BlockQ4_K,
+                                    out_features * nb,
+                                )
+                            };
+                            RepackedWeight::Q4_K(repack_weight_q4_k(
+                                weights,
+                                out_features,
+                                in_features,
+                            ))
+                        }
+                        QuantType::Q5_K => {
+                            let weights: &[BlockQ5_K] = unsafe {
+                                std::slice::from_raw_parts(
+                                    weight_data.as_ptr() as *const BlockQ5_K,
+                                    out_features * nb,
+                                )
+                            };
+                            RepackedWeight::Q5_K(repack_weight_q5_k(
+                                weights,
+                                out_features,
+                                in_features,
+                            ))
+                        }
+                        QuantType::Q6_K => {
+                            let weights: &[BlockQ6_K] = unsafe {
+                                std::slice::from_raw_parts(
+                                    weight_data.as_ptr() as *const BlockQ6_K,
+                                    out_features * nb,
+                                )
+                            };
+                            RepackedWeight::Q6_K(repack_weight_q6_k(
+                                weights,
+                                out_features,
+                                in_features,
+                            ))
+                        }
+                        _ => {
+                            return Err(format!(
+                                "Unsupported quant type {:?} for interleaved GEMM",
+                                quant_type
+                            ));
+                        }
+                    };
+                    cache.insert(key.clone(), repacked);
+                }
+            }
+
+            // Get cached repacked weight
+            let cache = self.repacked_weights.borrow();
+            let repacked = cache.get(&key).unwrap();
+
+            match (quant_type, repacked) {
+                (QuantType::Q4_K, RepackedWeight::Q4_K(weights)) => unsafe {
+                    gemm_q4_k_x8_q8_k_x4(
+                        weights,
+                        &input_interleaved,
+                        outputs[i],
+                        out_features,
+                        in_features,
+                        n_tokens,
+                        self.n_threads_batch,
+                    );
+                },
+                (QuantType::Q5_K, RepackedWeight::Q5_K(weights)) => unsafe {
+                    gemm_q5_k_x8_q8_k_x4(
+                        weights,
+                        &input_interleaved,
+                        outputs[i],
+                        out_features,
+                        in_features,
+                        n_tokens,
+                        self.n_threads_batch,
+                    );
+                },
+                (QuantType::Q6_K, RepackedWeight::Q6_K(weights)) => unsafe {
+                    gemm_q6_k_x8_q8_k_x4(
+                        weights,
+                        &input_interleaved,
+                        outputs[i],
+                        out_features,
+                        in_features,
+                        n_tokens,
+                        self.n_threads_batch,
+                    );
+                },
+                _ => {
+                    return Err(format!(
+                        "Quant type mismatch for weight '{}'",
+                        weight_name
+                    ));
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Interleaved GEMM with fused quantization: F32 input -> Q8_Kx4 -> GEMM
+    /// This is the optimized path matching reference implementation
+    /// Requires: n_tokens % 4 == 0, out_features % 8 == 0
+    #[cfg(target_arch = "aarch64")]
+    fn linear_gemm_batch_interleaved_fused(
+        &self,
+        input: &[f32], // F32 input: [n_tokens * in_features]
+        in_features: usize,
+        n_tokens: usize,
+        weight_names: &[&str],
+        outputs: &mut [&mut [f32]],
+    ) -> Result<(), String> {
+        use crate::backend::arm::interleaved_gemm::{
+            gemm_q4_k_x8_q8_k_x4, gemm_q5_k_x8_q8_k_x4, gemm_q6_k_x8_q8_k_x4,
+        };
+        use crate::backend::arm::quant::quantize_f32_to_q8_k_x4_neon_wrapper;
+        use crate::backend::arm::repack::{
+            repack_weight_q4_k, repack_weight_q5_k, repack_weight_q6_k,
+        };
+        use crate::types::{BlockQ4_K, BlockQ5_K, BlockQ6_K, BlockQ8_Kx4};
+
+        assert!(
+            n_tokens % 4 == 0,
+            "n_tokens must be multiple of 4 for interleaved GEMM"
+        );
+        assert!(in_features % QK_K == 0, "in_features must be multiple of 256");
+
+        let nb = in_features / QK_K;
+        let n_token_groups = n_tokens / 4;
+
+        // Allocate interleaved input buffer (will be optimized away or reused)
+        let mut input_interleaved: Vec<BlockQ8_Kx4> =
+            vec![unsafe { std::mem::zeroed() }; n_token_groups * nb];
+
+        // Fused quantization: F32 -> Q8_Kx4
+        // Process each group of 4 tokens
+        for g in 0..n_token_groups {
+            let token_start = g * 4;
+            // Input for this group: 4 tokens * in_features elements
+            let group_input = &input
+                [token_start * in_features..(token_start + 4) * in_features];
+            let group_output = &mut input_interleaved[g * nb..(g + 1) * nb];
+
+            quantize_f32_to_q8_k_x4_neon_wrapper(
+                group_input,
+                group_output,
+                in_features,
+            );
+        }
+
+        // Process each weight
+        for (i, weight_name) in weight_names.iter().enumerate() {
+            let tensor = self
+                .model
+                .get_tensor_meta(weight_name)
+                .ok_or(format!("Weight '{}' not found", weight_name))?;
+
+            let out_features = outputs[i].len() / n_tokens;
+            let quant_type = tensor.quant_type;
+
+            // Get or create repacked weight from cache
+            let key = format!(
+                "{}:{}:{}:fused",
+                weight_name, out_features, in_features
+            );
             {
                 let mut cache = self.repacked_weights.borrow_mut();
                 if !cache.contains_key(&key) {

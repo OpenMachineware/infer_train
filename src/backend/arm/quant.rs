@@ -369,3 +369,259 @@ pub fn quantize_q8_k(x: &[f32], y: &mut [BlockQ8_K]) {
 pub fn quantize_q8_0(x: &[f32], y: &mut [BlockQ8_0]) {
     quantize_row_q8_0(x, y)
 }
+
+// ============================================================================
+// Fused Quantization: F32 -> Q8_Kx4 (for interleaved GEMM)
+// ============================================================================
+
+use crate::types::BlockQ8_Kx4;
+
+/// Fused quantization: 4 rows of F32 -> BlockQ8_Kx4
+/// This is the key optimization - quantize and interleave in one pass
+///
+/// Input layout: 4 rows of `k` elements each, stored row-major
+/// Output: interleaved Q8_Kx4 blocks
+///
+/// Follows reference's ggml_quantize_mat_q8_K_4x4_generic
+#[cfg(target_arch = "aarch64")]
+pub fn quantize_f32_to_q8_k_x4(
+    x: &[f32], // 4 rows * k elements
+    y: &mut [BlockQ8_Kx4],
+    k: usize, // elements per row (must be multiple of QK_K)
+) {
+    assert!(k % QK_K == 0, "k must be multiple of QK_K");
+    assert!(x.len() >= 4 * k, "input must have 4 rows of k elements");
+    let nb = k / QK_K;
+    assert!(y.len() >= nb, "output must have at least nb blocks");
+
+    // Process each 256-element block
+    for i in 0..nb {
+        // Step 1: Find max for each of 4 rows
+        let mut amax = [0.0f32; 4];
+        let mut max_val = [0.0f32; 4];
+
+        for row in 0..4 {
+            for j in 0..QK_K {
+                let val = x[row * k + i * QK_K + j];
+                let abs_val = val.abs();
+                if abs_val > amax[row] {
+                    amax[row] = abs_val;
+                    max_val[row] = val;
+                }
+            }
+        }
+
+        // Step 2: Compute scales
+        // iscale = -127/max (preserves sign)
+        // d = 1/iscale = -max/127
+        let mut iscale = [0.0f32; 4];
+        for row in 0..4 {
+            if amax[row] != 0.0 {
+                iscale[row] = -127.0 / max_val[row];
+                y[i].d[row] = 1.0 / iscale[row];
+            } else {
+                y[i].d[row] = 0.0;
+            }
+        }
+
+        // Step 3: Interleave quantized values
+        // Interleave pattern (blck_size_interleave = 4):
+        // src_offset = (j / 16) * 4 + (j % 4)
+        // src_id = (j % 16) / 4
+        //
+        // This creates: qs[0-3] = elem 0-3 from tokens 0-3
+        //              qs[4-7] = elem 4-7 from tokens 0-3
+        //              etc.
+
+        // Initialize bsums
+        y[i].bsums.fill(0);
+
+        for j in 0..(QK_K * 4) {
+            // Compute source indices
+            let src_offset = (j / 16) * 4 + (j % 4);
+            let src_id = (j % 16) / 4;
+
+            // Get value and quantize
+            let val = x[src_id * k + i * QK_K + src_offset];
+            let q = (iscale[src_id] * val).round() as i32;
+            let q_clamped = q.clamp(-128, 127) as i8;
+
+            y[i].qs[j] = q_clamped;
+
+            // Update bsums
+            // bsums index: (((j & 15) >> 2) << 2) + ((j >> 8) << 4) + ((j >> 6) & 3)
+            // This maps to: 4 tokens * 16 sub-blocks per token
+            let bsum_idx =
+                (((j & 15) >> 2) << 2) + ((j >> 8) << 4) + ((j >> 6) & 3);
+            y[i].bsums[bsum_idx] += q_clamped as i16;
+        }
+    }
+}
+
+/// NEON-optimized fused quantization
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+pub unsafe fn quantize_f32_to_q8_k_x4_neon(
+    x: &[f32],
+    y: &mut [BlockQ8_Kx4],
+    k: usize,
+) {
+    use std::arch::aarch64::*;
+
+    assert!(k % QK_K == 0);
+    let nb = k / QK_K;
+
+    // Process each 256-element block
+    for i in 0..nb {
+        // Initialize bsums
+        y[i].bsums.fill(0);
+
+        // Step 1: Find max for each row using NEON
+        let mut amax = [0.0f32; 4];
+        let mut max_val = [0.0f32; 4];
+
+        for row in 0..4 {
+            let row_ptr = x.as_ptr().add(row * k + i * QK_K);
+            let mut max_vec = vdupq_n_f32(0.0);
+
+            for j in 0..64 {
+                let v = vld1q_f32(row_ptr.add(j * 4));
+                let abs_v = vabsq_f32(v);
+                max_vec = vmaxq_f32(max_vec, abs_v);
+            }
+
+            amax[row] = vmaxvq_f32(max_vec);
+
+            // Find the actual max value (not just abs)
+            // Need to check sign
+            if amax[row] > 0.0 {
+                // Find element with this absolute max
+                for j in 0..256 {
+                    let val = *row_ptr.add(j);
+                    if val.abs() == amax[row] {
+                        max_val[row] = val;
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Step 2: Compute scales
+        let mut iscale = [0.0f32; 4];
+        for row in 0..4 {
+            if amax[row] != 0.0 {
+                iscale[row] = -127.0 / max_val[row];
+                y[i].d[row] = 1.0 / iscale[row];
+            } else {
+                y[i].d[row] = 0.0;
+            }
+        }
+
+        // Step 3: Interleave quantized values using NEON
+        // Process in chunks of 16 elements per token
+        // Layout: each 16-byte chunk has 4 bytes from each of 4 tokens
+
+        for j_block in 0..64 {
+            // j_block corresponds to output bytes [j_block*16, (j_block+1)*16)
+            // For each output position, we need:
+            // - src_offset = base + 0..3
+            // - src_id = 0..3
+
+            // Determine which 16-element group within QK_K
+            let qk_group = j_block / 4; // 0..15
+            let interleave_group = j_block % 4; // 0..3
+
+            // Base element index within QK_K for this group
+            let base_elem = qk_group * 16 + interleave_group * 4;
+
+            // Load 4 elements from each of 4 tokens
+            let mut q_vals: [i8; 16] = [0; 16];
+
+            for tok in 0..4 {
+                let row_ptr = x.as_ptr().add(tok * k + i * QK_K + base_elem);
+                let iscale_vec = vdupq_n_f32(iscale[tok]);
+
+                // Load 4 floats
+                let v = vld1q_f32(row_ptr);
+
+                // Scale and round (use vrndaq for round-ties-away-from-zero like scalar version)
+                let scaled = vmulq_f32(v, iscale_vec);
+                let rounded = vrndaq_f32(scaled);
+                let q_int = vcvtq_s32_f32(rounded);
+
+                // Clamp to [-128, 127]
+                let clamped = vminq_s32(
+                    vmaxq_s32(q_int, vdupq_n_s32(-128)),
+                    vdupq_n_s32(127),
+                );
+
+                // Pack to i8
+                let q16 = vmovn_s32(clamped);
+
+                // Store at correct positions in q_vals
+                // Interleave pattern: bytes [0-3] = elem 0 of tokens 0-3
+                //                     bytes [4-7] = elem 1 of tokens 0-3
+                // So token tok's elem e goes to byte [tok*4 + e]
+                // Note: vget_lane requires constant lane index
+                q_vals[tok * 4 + 0] = vget_lane_s16(q16, 0) as i8;
+                q_vals[tok * 4 + 1] = vget_lane_s16(q16, 1) as i8;
+                q_vals[tok * 4 + 2] = vget_lane_s16(q16, 2) as i8;
+                q_vals[tok * 4 + 3] = vget_lane_s16(q16, 3) as i8;
+            }
+
+            // Store the 16 interleaved bytes
+            let out_offset = j_block * 16;
+            std::ptr::copy_nonoverlapping(
+                q_vals.as_ptr(),
+                y[i].qs.as_mut_ptr().add(out_offset),
+                16,
+            );
+
+            // Update bsums for this block using the same formula as scalar version
+            // bsum_idx = (((j & 15) >> 2) << 2) + ((j >> 8) << 4) + ((j >> 6) & 3)
+            // For j_local=0..15:
+            // - j_local=0..3: bsum_idx = 0 + offset
+            // - j_local=4..7: bsum_idx = 4 + offset
+            // - j_local=8..11: bsum_idx = 8 + offset
+            // - j_local=12..15: bsum_idx = 12 + offset
+            // where offset = (j >> 8) << 4 + (j >> 6) & 3 = 0 for j < 64
+            //
+            // q_vals layout: [tok0_elem0-3, tok1_elem0-3, tok2_elem0-3, tok3_elem0-3]
+            // And interleave pattern:
+            // - j_local=0..3 (j=0..3): tok=0's elem 0-3 -> q_vals[0..4]
+            // - j_local=4..7 (j=4..7): tok=1's elem 0-3 -> q_vals[4..8]
+            // etc.
+            //
+            // So for j_local, the correct mapping is:
+            // bsum_idx = (j_local / 4) * 4 + (j_block / 16) * 16 + (j_block / 4 % 4)
+            // Simplified: bsum_idx = (j_local / 4) * 4 + extra terms from j >> 8 and j >> 6
+            let extra = ((j_block * 16) >> 8) << 4; // (j >> 8) << 4
+            let extra2 = ((j_block * 16) >> 6) & 3; // (j >> 6) & 3
+            for j_local in 0..16 {
+                let j = j_block * 16 + j_local;
+                let bsum_idx = (((j & 15) >> 2) << 2) + extra + extra2;
+                // For this j_local, which q_vals element?
+                // j_local=0..3 -> token0's elem 0-3 -> q_vals[0..4]
+                // j_local=4..7 -> token1's elem 0-3 -> q_vals[4..8]
+                // So j_local maps to q_vals[j_local]
+                y[i].bsums[bsum_idx] += q_vals[j_local] as i16;
+            }
+        }
+    }
+}
+
+/// Public interface for fused quantization (NEON version)
+#[cfg(target_arch = "aarch64")]
+pub fn quantize_f32_to_q8_k_x4_neon_wrapper(
+    x: &[f32],
+    y: &mut [BlockQ8_Kx4],
+    k: usize,
+) {
+    unsafe { quantize_f32_to_q8_k_x4_neon(x, y, k) }
+}
+
+/// Fallback scalar version for non-aarch64
+#[cfg(not(target_arch = "aarch64"))]
+pub fn quantize_f32_to_q8_k_x4(x: &[f32], y: &mut [BlockQ8_Kx4], k: usize) {
+    unimplemented!("Fused quantization requires aarch64 with NEON");
+}

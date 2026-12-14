@@ -507,9 +507,7 @@ path = "tools/flash_attn_f16_compare.rs"
 name = "debug_q6k_gemm"
 path = "tests/debug_q6k_gemm.rs"
 
-[[bin]]
-name = "check_down_proj"
-path = "/tmp/check_down_proj.rs"
+
 
 
 
@@ -560,3 +558,19 @@ path = "tools/cache_behavior_analysis.rs"
 [[bin]]
 name = "chunk_size_test"
 path = "tools/chunk_size_test.rs"
+
+[[bin]]
+name = "quant_repack_overhead"
+path = "tools/quant_repack_overhead.rs"
+
+[[bin]]
+name = "prefill_breakdown_detailed"
+path = "tools/prefill_breakdown_detailed.rs"
+
+[[bin]]
+name = "fused_quant_bench"
+path = "tools/fused_quant_bench.rs"
+
+[[bin]]
+name = "fused_quant_debug"
+path = "tools/fused_quant_debug.rs"

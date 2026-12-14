@@ -18,6 +18,9 @@ struct Args {
 
 #[cfg(target_arch = "aarch64")]
 fn main() {
+    #[cfg(feature = "debug-log")]
+    env_logger::init();
+
     let args = Args::parse();
 
     let gguf = GGUFFile::load(&args.model).expect("Failed to load GGUF");
