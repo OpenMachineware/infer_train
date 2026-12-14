@@ -241,6 +241,35 @@ pub fn swiglu_f32_inplace_parallel(gate: &mut [f32], up: &[f32]) {
         });
 }
 
+/// Parallel in-place SwiGLU with row-based parallelism
+/// Each row corresponds to one token's intermediate activations
+/// gate = silu(gate) * up
+#[cfg(target_arch = "aarch64")]
+pub fn swiglu_f32_inplace_parallel_rows(
+    gate: &mut [f32],
+    up: &[f32],
+    n_tokens: usize,
+    intermediate_size: usize,
+) {
+    use rayon::prelude::*;
+
+    debug_assert_eq!(gate.len(), up.len());
+    debug_assert_eq!(gate.len(), n_tokens * intermediate_size);
+
+    // For small batches, use element-based parallelism
+    if n_tokens < 4 {
+        unsafe { swiglu_f32_inplace_neon(gate, up) };
+        return;
+    }
+
+    // Process each token's row in parallel (like llama.cpp)
+    gate.par_chunks_mut(intermediate_size)
+        .zip(up.par_chunks(intermediate_size))
+        .for_each(|(gate_row, up_row)| {
+            unsafe { swiglu_f32_inplace_neon(gate_row, up_row) };
+        });
+}
+
 // Fallback scalar implementations
 #[cfg(not(target_arch = "aarch64"))]
 pub fn silu_f32(x: &[f32], output: &mut [f32]) {

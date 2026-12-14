@@ -6,7 +6,9 @@
 use std::cell::RefCell;
 
 use crate::backend::arm::{
-    activation::{silu_f32_inplace, swiglu_f32_inplace_parallel},
+    activation::{
+        silu_f32_inplace, swiglu_f32_inplace, swiglu_f32_inplace_parallel_rows,
+    },
     flash_attn::{
         flash_attn_f16, flash_attn_multihead_causal_tiled_f16,
         flash_attn_q8_0_optimized,
@@ -951,8 +953,8 @@ impl ForwardExecutor {
             }
             saved
         } else {
-            // Fast path: fused NEON kernel
-            swiglu_f32_inplace_parallel(gate, up);
+            // Fast path: fused NEON kernel (single-threaded for decode)
+            swiglu_f32_inplace(gate, up);
             None
         };
 
@@ -1465,9 +1467,9 @@ impl ForwardExecutor {
         }
         self.time_op("gate_up_proj", t_gate_up.elapsed().as_micros() as u64);
 
-        // Batch SwiGLU - fused NEON kernel with parallel processing
+        // Batch SwiGLU - fused NEON kernel with row-based parallelism
         let t_swiglu = std::time::Instant::now();
-        swiglu_f32_inplace_parallel(gate, up);
+        swiglu_f32_inplace_parallel_rows(gate, up, n_tokens, intermediate_size);
         self.time_op("swiglu", t_swiglu.elapsed().as_micros() as u64);
 
         // Batch Down projection
