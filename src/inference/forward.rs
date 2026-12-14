@@ -197,6 +197,14 @@ pub struct ForwardExecutor {
     /// Size: max_tokens/4 * max_features/256 * sizeof(BlockQ8_Kx4)
     #[cfg(target_arch = "aarch64")]
     fused_quant_buf: Vec<crate::types::BlockQ8_Kx4>,
+    /// Pre-allocated decode path buffers (avoid per-token allocation)
+    decode_q: Vec<f32>,
+    decode_k: Vec<f32>,
+    decode_v: Vec<f32>,
+    decode_attn_output: Vec<f32>,
+    decode_attn_out: Vec<f32>,
+    decode_q_tmp: Vec<f32>,
+    decode_k_tmp: Vec<f32>,
 }
 
 impl ForwardExecutor {
@@ -393,6 +401,17 @@ impl ForwardExecutor {
             repacked_input: RefCell::new(std::collections::HashMap::new()),
             #[cfg(target_arch = "aarch64")]
             fused_quant_buf,
+            // Decode path buffers
+            decode_q: vec![0.0f32; config.n_heads * config.head_dim()],
+            decode_k: vec![0.0f32; config.n_kv_heads * config.head_dim()],
+            decode_v: vec![0.0f32; config.n_kv_heads * config.head_dim()],
+            decode_attn_output: vec![
+                0.0f32;
+                config.n_heads * config.head_dim()
+            ],
+            decode_attn_out: vec![0.0f32; config.hidden_size],
+            decode_q_tmp: vec![0.0f32; config.n_heads * config.head_dim()],
+            decode_k_tmp: vec![0.0f32; config.n_kv_heads * config.head_dim()],
         }
     }
 
@@ -1560,177 +1579,206 @@ impl ForwardExecutor {
             QuantFormat::None => normed_len,
         };
 
-        // Allocate Q/K/V
-        let mut q = vec![0.0f32; n_heads * head_dim];
-        let mut k = vec![0.0f32; n_kv_heads * head_dim];
-        let mut v = vec![0.0f32; n_kv_heads * head_dim];
+        // Use pre-allocated decode buffers via raw pointers to avoid borrow conflicts
+        let q_size = n_heads * head_dim;
+        let kv_size = n_kv_heads * head_dim;
+
+        // Get raw pointers to buffers
+        let q_ptr = self.decode_q.as_mut_ptr();
+        let k_ptr = self.decode_k.as_mut_ptr();
+        let v_ptr = self.decode_v.as_mut_ptr();
+
+        // Zero buffers
+        unsafe {
+            std::ptr::write_bytes(q_ptr, 0, q_size);
+            std::ptr::write_bytes(k_ptr, 0, kv_size);
+            std::ptr::write_bytes(v_ptr, 0, kv_size);
+        }
 
         // Batch Q/K/V GEMV
-        self.linear_quantized_batch_graph(
-            quant_format,
-            in_features,
-            &[&weights.attn_q, &weights.attn_k, &weights.attn_v],
-            &mut [&mut q, &mut k, &mut v],
-        )?;
+        unsafe {
+            let q = std::slice::from_raw_parts_mut(q_ptr, q_size);
+            let k = std::slice::from_raw_parts_mut(k_ptr, kv_size);
+            let v = std::slice::from_raw_parts_mut(v_ptr, kv_size);
 
-        // Add Q/K/V bias if present
-        self.add_bias(&mut q, &weights.attn_q_bias)?;
-        self.add_bias(&mut k, &weights.attn_k_bias)?;
-        self.add_bias(&mut v, &weights.attn_v_bias)?;
-
-        // Q/K norm (optional)
-        let has_qk_norm = self.model.get_tensor(&weights.attn_q_norm).is_some()
-            && self.model.get_tensor(&weights.attn_k_norm).is_some();
-
-        if has_qk_norm {
-            let mut q_tmp = vec![0.0f32; n_heads * head_dim];
-            q_tmp.copy_from_slice(&q);
-            self.qk_norm(
-                &q_tmp,
-                &weights.attn_q_norm,
-                n_heads,
-                head_dim,
-                &mut q,
+            self.linear_quantized_batch_graph(
+                quant_format,
+                in_features,
+                &[&weights.attn_q, &weights.attn_k, &weights.attn_v],
+                &mut [q, k, v],
             )?;
 
-            let mut k_tmp = vec![0.0f32; n_kv_heads * head_dim];
-            k_tmp.copy_from_slice(&k);
-            self.qk_norm(
-                &k_tmp,
-                &weights.attn_k_norm,
-                n_kv_heads,
+            // Add Q/K/V bias if present
+            self.add_bias(q, &weights.attn_q_bias)?;
+            self.add_bias(k, &weights.attn_k_bias)?;
+            self.add_bias(v, &weights.attn_v_bias)?;
+
+            // Q/K norm (optional)
+            let has_qk_norm =
+                self.model.get_tensor(&weights.attn_q_norm).is_some()
+                    && self.model.get_tensor(&weights.attn_k_norm).is_some();
+
+            if has_qk_norm {
+                self.decode_q_tmp[..q_size].copy_from_slice(&q[..q_size]);
+                self.qk_norm(
+                    &self.decode_q_tmp[..q_size],
+                    &weights.attn_q_norm,
+                    n_heads,
+                    head_dim,
+                    q,
+                )?;
+
+                self.decode_k_tmp[..kv_size].copy_from_slice(&k[..kv_size]);
+                self.qk_norm(
+                    &self.decode_k_tmp[..kv_size],
+                    &weights.attn_k_norm,
+                    n_kv_heads,
+                    head_dim,
+                    k,
+                )?;
+            }
+
+            // RoPE
+            rope_f32_inplace(
+                q,
+                self.seq_pos,
                 head_dim,
-                &mut k,
-            )?;
-        }
+                head_dim,
+                config.rope_freq_base,
+            );
+            rope_f32_inplace(
+                k,
+                self.seq_pos,
+                head_dim,
+                head_dim,
+                config.rope_freq_base,
+            );
 
-        // RoPE
-        rope_f32_inplace(
-            &mut q,
-            self.seq_pos,
-            head_dim,
-            head_dim,
-            config.rope_freq_base,
-        );
-        rope_f32_inplace(
-            &mut k,
-            self.seq_pos,
-            head_dim,
-            head_dim,
-            config.rope_freq_base,
-        );
+            // KV cache update
+            let kv_head_offset = self.seq_pos * head_dim;
+            let nb_per_pos = (head_dim + QK8_0 - 1) / QK8_0;
 
-        // KV cache update
-        let kv_head_offset = self.seq_pos * head_dim;
-        let nb_per_pos = (head_dim + QK8_0 - 1) / QK8_0;
+            for h in 0..n_kv_heads {
+                let src_offset = h * head_dim;
+                let dst_offset =
+                    h * self.kv_capacity * head_dim + kv_head_offset;
 
-        for h in 0..n_kv_heads {
-            let src_offset = h * head_dim;
-            let dst_offset = h * self.kv_capacity * head_dim + kv_head_offset;
-
-            if self.kv_cache_type == KvCacheType::F16 {
-                // Convert F32 to F16 for KV cache storage
-                for (i, &val) in
-                    k[src_offset..src_offset + head_dim].iter().enumerate()
-                {
-                    self.kv_cache_k[layer_idx][dst_offset + i] =
-                        half::f16::from_f32(val);
+                if self.kv_cache_type == KvCacheType::F16 {
+                    // Convert F32 to F16 for KV cache storage
+                    for (i, &val) in
+                        k[src_offset..src_offset + head_dim].iter().enumerate()
+                    {
+                        self.kv_cache_k[layer_idx][dst_offset + i] =
+                            half::f16::from_f32(val);
+                    }
+                    for (i, &val) in
+                        v[src_offset..src_offset + head_dim].iter().enumerate()
+                    {
+                        self.kv_cache_v[layer_idx][dst_offset + i] =
+                            half::f16::from_f32(val);
+                    }
                 }
-                for (i, &val) in
-                    v[src_offset..src_offset + head_dim].iter().enumerate()
-                {
-                    self.kv_cache_v[layer_idx][dst_offset + i] =
-                        half::f16::from_f32(val);
+
+                if self.kv_cache_type == KvCacheType::Q8_0 {
+                    let q8_offset = h * self.kv_capacity * nb_per_pos
+                        + self.seq_pos * nb_per_pos;
+
+                    crate::backend::arm::quant::quantize_q8_0(
+                        &k[src_offset..src_offset + head_dim],
+                        &mut self.kv_cache_k_q8[layer_idx]
+                            [q8_offset..q8_offset + nb_per_pos],
+                    );
+
+                    crate::backend::arm::quant::quantize_q8_0(
+                        &v[src_offset..src_offset + head_dim],
+                        &mut self.kv_cache_v_q8[layer_idx]
+                            [q8_offset..q8_offset + nb_per_pos],
+                    );
                 }
             }
+
+            // Flash attention - sequential for decode (single token)
+            // Parallelizing across heads for single-token decode has too much overhead
+            // The thread spawn cost exceeds the compute benefit for memory-bound flash attention
+            let attn_output_size = n_heads * head_dim;
+            let attn_output_ptr = self.decode_attn_output.as_mut_ptr();
+            std::ptr::write_bytes(attn_output_ptr, 0, attn_output_size);
+            let attn_output = std::slice::from_raw_parts_mut(
+                attn_output_ptr,
+                attn_output_size,
+            );
+
+            let scale = 1.0 / (head_dim as f32).sqrt();
 
             if self.kv_cache_type == KvCacheType::Q8_0 {
-                let q8_offset = h * self.kv_capacity * nb_per_pos
-                    + self.seq_pos * nb_per_pos;
+                for h in 0..n_heads {
+                    let kv_head_idx = h * n_kv_heads / n_heads;
+                    let q8_offset = kv_head_idx * self.kv_capacity * nb_per_pos;
 
-                crate::backend::arm::quant::quantize_q8_0(
-                    &k[src_offset..src_offset + head_dim],
-                    &mut self.kv_cache_k_q8[layer_idx]
-                        [q8_offset..q8_offset + nb_per_pos],
-                );
+                    flash_attn_q8_0_optimized(
+                        &q[h * head_dim..(h + 1) * head_dim],
+                        &self.kv_cache_k_q8[layer_idx][q8_offset
+                            ..q8_offset + (self.seq_pos + 1) * nb_per_pos],
+                        &self.kv_cache_v_q8[layer_idx][q8_offset
+                            ..q8_offset + (self.seq_pos + 1) * nb_per_pos],
+                        self.seq_pos + 1,
+                        head_dim,
+                        &mut attn_output[h * head_dim..(h + 1) * head_dim],
+                        scale,
+                    );
+                }
+            } else {
+                // F16 KV cache - use fused F16 flash attention (no conversion needed)
+                for h in 0..n_heads {
+                    let kv_head_idx = h * n_kv_heads / n_heads;
+                    let cache_offset =
+                        kv_head_idx * self.kv_capacity * head_dim;
 
-                crate::backend::arm::quant::quantize_q8_0(
-                    &v[src_offset..src_offset + head_dim],
-                    &mut self.kv_cache_v_q8[layer_idx]
-                        [q8_offset..q8_offset + nb_per_pos],
-                );
+                    flash_attn_f16(
+                        &q[h * head_dim..(h + 1) * head_dim],
+                        &self.kv_cache_k[layer_idx][cache_offset
+                            ..cache_offset + (self.seq_pos + 1) * head_dim],
+                        &self.kv_cache_v[layer_idx][cache_offset
+                            ..cache_offset + (self.seq_pos + 1) * head_dim],
+                        None,
+                        &mut attn_output[h * head_dim..(h + 1) * head_dim],
+                        head_dim,
+                        self.seq_pos + 1,
+                        scale,
+                    );
+                }
             }
-        }
 
-        // Flash attention - sequential for decode (single token)
-        // Parallelizing across heads for single-token decode has too much overhead
-        // The thread spawn cost exceeds the compute benefit for memory-bound flash attention
-        let mut attn_output = vec![0.0f32; n_heads * head_dim];
+            // Output projection
+            let attn_out_ptr = self.decode_attn_out.as_mut_ptr();
+            std::ptr::write_bytes(attn_out_ptr, 0, hidden_size);
+            let attn_out =
+                std::slice::from_raw_parts_mut(attn_out_ptr, hidden_size);
 
-        let scale = 1.0 / (head_dim as f32).sqrt();
+            let tensor =
+                self.model.get_tensor_meta(&weights.attn_output).ok_or_else(
+                    || format!("Weight '{}' not found", &weights.attn_output),
+                )?;
+            let weight_data = self
+                .model
+                .get_tensor(&weights.attn_output)
+                .ok_or_else(|| {
+                    format!("Weight data '{}' not found", &weights.attn_output)
+                })?;
+            let stride = tensor.strides.get(1).copied().unwrap_or(0) as usize;
 
-        if self.kv_cache_type == KvCacheType::Q8_0 {
-            for h in 0..n_heads {
-                let kv_head_idx = h * n_kv_heads / n_heads;
-                let q8_offset = kv_head_idx * self.kv_capacity * nb_per_pos;
-
-                flash_attn_q8_0_optimized(
-                    &q[h * head_dim..(h + 1) * head_dim],
-                    &self.kv_cache_k_q8[layer_idx][q8_offset
-                        ..q8_offset + (self.seq_pos + 1) * nb_per_pos],
-                    &self.kv_cache_v_q8[layer_idx][q8_offset
-                        ..q8_offset + (self.seq_pos + 1) * nb_per_pos],
-                    self.seq_pos + 1,
-                    head_dim,
-                    &mut attn_output[h * head_dim..(h + 1) * head_dim],
-                    scale,
-                );
-            }
-        } else {
-            // F16 KV cache - use fused F16 flash attention (no conversion needed)
-            for h in 0..n_heads {
-                let kv_head_idx = h * n_kv_heads / n_heads;
-                let cache_offset = kv_head_idx * self.kv_capacity * head_dim;
-
-                flash_attn_f16(
-                    &q[h * head_dim..(h + 1) * head_dim],
-                    &self.kv_cache_k[layer_idx][cache_offset
-                        ..cache_offset + (self.seq_pos + 1) * head_dim],
-                    &self.kv_cache_v[layer_idx][cache_offset
-                        ..cache_offset + (self.seq_pos + 1) * head_dim],
-                    None,
-                    &mut attn_output[h * head_dim..(h + 1) * head_dim],
-                    head_dim,
-                    self.seq_pos + 1,
-                    scale,
-                );
-            }
-        }
-
-        // Output projection
-        let mut attn_out = vec![0.0f32; hidden_size];
-
-        let tensor =
-            self.model.get_tensor_meta(&weights.attn_output).ok_or_else(
-                || format!("Weight '{}' not found", &weights.attn_output),
+            linear::linear_f32_with_buf(
+                &attn_output,
+                weight_data,
+                tensor.quant_type,
+                stride,
+                attn_out,
+                self.n_threads,
+                &mut self.attn_output_q8k,
             )?;
-        let weight_data =
-            self.model.get_tensor(&weights.attn_output).ok_or_else(|| {
-                format!("Weight data '{}' not found", &weights.attn_output)
-            })?;
-        let stride = tensor.strides.get(1).copied().unwrap_or(0) as usize;
 
-        linear::linear_f32_with_buf(
-            &attn_output,
-            weight_data,
-            tensor.quant_type,
-            stride,
-            &mut attn_out,
-            self.n_threads,
-            &mut self.attn_output_q8k,
-        )?;
-
-        Ok(attn_out)
+            Ok(attn_out.to_vec())
+        }
     }
 
     /// Forward pass for MLA attention (single token decode)
